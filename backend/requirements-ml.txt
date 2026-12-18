@@ -1,0 +1,6 @@
+# Optional ML benchmarking, calibration, and SHAP explainability dependencies
+# Core ValkyrieTrace runtime dependencies live in requirements.txt.
+scikit-learn==1.10.0
+lightgbm==4.7.0
+xgboost==3.4.1
+shap==0.54.1

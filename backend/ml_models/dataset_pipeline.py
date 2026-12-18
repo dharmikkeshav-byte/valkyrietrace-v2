@@ -506,7 +506,7 @@ def split_dataset(
       3) Family-aware StratifiedGroupKFold / GroupShuffleSplit if family labels exist.
       4) Stratified random split (after SHA-256 & vector deduplication).
     """
-    from sklearn.model_selection import GroupShuffleSplit, StratifiedShuffleSplit
+    from sklearn.model_selection import GroupShuffleSplit, StratifiedGroupKFold, StratifiedShuffleSplit
 
     n = len(ds.y)
     if n < 20:
@@ -533,8 +533,15 @@ def split_dataset(
             populated_fam = [f for f in ds.families if f]
             if len(populated_fam) >= int(0.5 * n) and len(set(populated_fam)) >= 5:
                 groups = np.array([f if f else f"anon_{i}" for i, f in enumerate(ds.families)])
-                gss = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
-                trainval_idx, test_idx = next(gss.split(ds.X, ds.y, groups=groups))
+                n_splits_test = max(2, min(len(set(populated_fam)), int(round(1.0 / max(0.05, test_size)))))
+                pos_g = {g for g, yv in zip(groups, ds.y) if yv == 1}
+                neg_g = {g for g, yv in zip(groups, ds.y) if yv == 0}
+                if min(len(pos_g), len(neg_g)) >= 2:
+                    sgkf = StratifiedGroupKFold(n_splits=min(n_splits_test, len(pos_g), len(neg_g)))
+                    trainval_idx, test_idx = next(sgkf.split(ds.X, ds.y, groups=groups))
+                else:
+                    gss = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
+                    trainval_idx, test_idx = next(gss.split(ds.X, ds.y, groups=groups))
                 split_strategy = "family_group_isolated"
             else:
                 sss = StratifiedShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
@@ -547,8 +554,16 @@ def split_dataset(
     tv_fams = [ds.families[i] for i in trainval_idx]
     if sum(1 for f in tv_fams if f) >= int(0.5 * len(trainval_idx)) and len(set(tv_fams)) >= 4:
         tv_groups = np.array([f if f else f"anon_{i}" for i, f in zip(trainval_idx, tv_fams)])
-        gss_val = GroupShuffleSplit(n_splits=1, test_size=rel_val, random_state=seed + 1)
-        tr_rel, val_rel = next(gss_val.split(ds.X[trainval_idx], ds.y[trainval_idx], groups=tv_groups))
+        tv_y = ds.y[trainval_idx]
+        pos_tv = {g for g, yv in zip(tv_groups, tv_y) if yv == 1}
+        neg_tv = {g for g, yv in zip(tv_groups, tv_y) if yv == 0}
+        if min(len(pos_tv), len(neg_tv)) >= 2:
+            n_splits_val = max(2, min(len(pos_tv), len(neg_tv), int(round(1.0 / rel_val))))
+            sgkf_val = StratifiedGroupKFold(n_splits=n_splits_val)
+            tr_rel, val_rel = next(sgkf_val.split(ds.X[trainval_idx], tv_y, groups=tv_groups))
+        else:
+            gss_val = GroupShuffleSplit(n_splits=1, test_size=rel_val, random_state=seed + 1)
+            tr_rel, val_rel = next(gss_val.split(ds.X[trainval_idx], tv_y, groups=tv_groups))
     else:
         sss_val = StratifiedShuffleSplit(n_splits=1, test_size=rel_val, random_state=seed + 1)
         tr_rel, val_rel = next(sss_val.split(ds.X[trainval_idx], ds.y[trainval_idx]))

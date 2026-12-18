@@ -128,14 +128,15 @@ def test_family_group_split_prevents_leakage(tmp_path: Path) -> None:
 def test_supervised_benchmark_and_calibrated_shap_inference(tmp_path: Path) -> None:
     jsonl = tmp_path / "train_ember.jsonl"
     recs = []
-    for i in range(120):
+    for i in range(160):
         is_mal = i % 2 == 1
-        month = f"2024-{(i % 12) + 1:02d}"
+        month = f"2024-{(i // 16) + 1:02d}"
+        fam_prefix = "mal_fam" if is_mal else "ben_fam"
         recs.append(_make_ember_record(
             idx=i,
             label=1 if is_mal else 0,
             sha256=f"{i:064x}",
-            family=f"fam_{i % 12}",
+            family=f"{fam_prefix}_{(i // 2) % 8}",
             appeared=month,
             malicious_profile=is_mal,
         ))

@@ -159,23 +159,27 @@ def _calibrate_model(estimator: Any, X_train: np.ndarray, y_train: np.ndarray, X
     """Calibrate predicted probabilities using isotonic/sigmoid calibration."""
     from sklearn.calibration import CalibratedClassifierCV
 
-    method = "isotonic" if len(y_val) >= 200 else "sigmoid"
-    try:
-        from sklearn.frozen import FrozenEstimator
-        cal = CalibratedClassifierCV(FrozenEstimator(estimator), method=method)
-        cal.fit(X_val, y_val)
-        return cal
-    except Exception:
-        # Cross-validated calibration on training set as fallback
-        n_pos = int(np.sum(y_train == 1))
-        n_neg = int(np.sum(y_train == 0))
-        cv_folds = max(2, min(3, n_pos, n_neg))
-        cal = CalibratedClassifierCV(estimator, method="sigmoid", cv=cv_folds)
-        cal.fit(X_train, y_train)
-        return cal
+    has_balanced_val = int(np.sum(y_val == 1)) >= 2 and int(np.sum(y_val == 0)) >= 2
+    if has_balanced_val:
+        method = "isotonic" if len(y_val) >= 200 else "sigmoid"
+        try:
+            from sklearn.frozen import FrozenEstimator
+            cal = CalibratedClassifierCV(FrozenEstimator(estimator), method=method)
+            cal.fit(X_val, y_val)
+            return cal
+        except Exception:
+            pass
+
+    # Cross-validated calibration on training set as fallback
+    n_pos = int(np.sum(y_train == 1))
+    n_neg = int(np.sum(y_train == 0))
+    cv_folds = max(2, min(3, n_pos, n_neg))
+    cal = CalibratedClassifierCV(estimator, method="sigmoid", cv=cv_folds)
+    cal.fit(X_train, y_train)
+    return cal
 
 
-def _build_candidates(y_train: np.ndarray, seed: int = 42) -> List[Tuple[str, Any, Dict[str, List[Any]]]]:
+def _build_candidates(y_train: np.ndarray, seed: int = 42, n_jobs: int = 1) -> List[Tuple[str, Any, Dict[str, List[Any]]]]:
     from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
     from sklearn.linear_model import LogisticRegression
     from sklearn.pipeline import Pipeline
@@ -188,7 +192,7 @@ def _build_candidates(y_train: np.ndarray, seed: int = 42) -> List[Tuple[str, An
     candidates: List[Tuple[str, Any, Dict[str, List[Any]]]] = [
         (
             "RandomForest",
-            RandomForestClassifier(class_weight="balanced", random_state=seed, n_jobs=-1),
+            RandomForestClassifier(class_weight="balanced", random_state=seed, n_jobs=n_jobs),
             {"n_estimators": [120, 240], "max_depth": [None, 12, 20], "min_samples_leaf": [1, 3]},
         ),
         (
@@ -202,7 +206,7 @@ def _build_candidates(y_train: np.ndarray, seed: int = 42) -> List[Tuple[str, An
                 ("scaler", StandardScaler()),
                 ("clf", LogisticRegression(class_weight="balanced", max_iter=1500, random_state=seed)),
             ]),
-            {"clf__C": [0.25, 1.0, 4.0]},
+            {"clf__alpha": [4.0, 1.0, 0.25]},
         ),
     ]
 
@@ -210,7 +214,7 @@ def _build_candidates(y_train: np.ndarray, seed: int = 42) -> List[Tuple[str, An
         from lightgbm import LGBMClassifier
         candidates.append((
             "LightGBM",
-            LGBMClassifier(class_weight="balanced", random_state=seed, verbose=-1, n_jobs=-1),
+            LGBMClassifier(class_weight="balanced", random_state=seed, verbose=-1, n_jobs=n_jobs),
             {"n_estimators": [120, 240], "learning_rate": [0.05, 0.1], "num_leaves": [31, 63]},
         ))
     except Exception:
@@ -224,7 +228,7 @@ def _build_candidates(y_train: np.ndarray, seed: int = 42) -> List[Tuple[str, An
                 scale_pos_weight=spw,
                 eval_metric="logloss",
                 random_state=seed,
-                n_jobs=-1,
+                n_jobs=n_jobs,
             ),
             {"n_estimators": [120, 220], "max_depth": [4, 6], "learning_rate": [0.05, 0.1]},
         ))
@@ -259,23 +263,32 @@ def train_supervised_benchmark(
     X_test = imputer.transform(X_test_raw)
 
     train_fams = [ds.families[i] for i in splits["train_idx"]]
+    pos_fams = {f for f, yv in zip(train_fams, y_train) if f and yv == 1}
+    neg_fams = {f for f, yv in zip(train_fams, y_train) if f and yv == 0}
+    min_class_fams = min(len(pos_fams), len(neg_fams))
     use_group_cv = (
         sum(1 for f in train_fams if f) >= int(0.5 * len(train_fams))
-        and len(set(train_fams)) >= 5
+        and min_class_fams >= 2
     )
     n_cv = max(2, min(5, int(np.sum(y_train == 1)), int(np.sum(y_train == 0))))
     if use_group_cv:
+        n_cv = min(n_cv, min_class_fams)
         cv = StratifiedGroupKFold(n_splits=n_cv)
         cv_groups = np.array([f if f else f"anon_{i}" for i, f in zip(splits["train_idx"], train_fams)])
     else:
         cv = StratifiedKFold(n_splits=n_cv, shuffle=True, random_state=seed)
         cv_groups = None
 
+    # Avoid nested worker-pool oversubscription on small/medium datasets
+    search_jobs = 1 if len(y_train) < 2000 else -1
+    est_jobs = 1 if search_jobs == -1 or len(y_train) < 2000 else -1
+    iter_cap = 3 if len(y_train) < 300 else 6
+
     leaderboard: List[Dict[str, Any]] = []
     fitted_models: Dict[str, Dict[str, Any]] = {}
 
-    for name, est, param_grid in _build_candidates(y_train, seed=seed):
-        n_iter = min(6, int(np.prod([len(v) for v in param_grid.values()])))
+    for name, est, param_grid in _build_candidates(y_train, seed=seed, n_jobs=est_jobs):
+        n_iter = min(iter_cap, int(np.prod([len(v) for v in param_grid.values()])))
         search = RandomizedSearchCV(
             est,
             param_distributions=param_grid,
@@ -283,7 +296,7 @@ def train_supervised_benchmark(
             scoring="roc_auc",
             cv=cv,
             random_state=seed,
-            n_jobs=-1,
+            n_jobs=search_jobs,
             refit=True,
         )
         if cv_groups is not None:
@@ -323,7 +336,7 @@ def train_supervised_benchmark(
     # Unsupervised Isolation Forest baseline (fit ONLY on benign training rows; anomaly score != probability)
     X_benign_tr = X_train[y_train == 0]
     if len(X_benign_tr) >= 10:
-        iforest = IsolationForest(n_estimators=150, contamination=0.10, random_state=seed, n_jobs=-1)
+        iforest = IsolationForest(n_estimators=150, contamination=0.10, random_state=seed, n_jobs=est_jobs)
         iforest.fit(X_benign_tr)
         val_anom = -iforest.score_samples(X_val)
         test_anom = -iforest.score_samples(X_test)
