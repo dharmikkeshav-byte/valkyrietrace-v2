@@ -71,6 +71,19 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 
 CREATE INDEX IF NOT EXISTS ix_chat_aid ON chat_messages (analysis_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS threat_intel_cache (
+    cache_key     TEXT PRIMARY KEY,
+    provider      TEXT NOT NULL,
+    ioc_type      TEXT NOT NULL,
+    ioc_value     TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    fetched_at    INTEGER NOT NULL,
+    expires_at    INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_ti_expires ON threat_intel_cache (expires_at);
 """
 
 
@@ -316,3 +329,57 @@ def clear_chat(aid: str) -> int:
     with db_session() as conn:
         cur = conn.execute("DELETE FROM chat_messages WHERE analysis_id = ?", (aid,))
         return int(cur.rowcount or 0)
+
+
+def get_ti_cache(cache_key: str, now_ts: int) -> Optional[Dict[str, Any]]:
+    with db_session() as conn:
+        row = conn.execute(
+            """
+            SELECT status, response_json, fetched_at, expires_at
+            FROM threat_intel_cache
+            WHERE cache_key = ? AND expires_at > ?
+            """,
+            (cache_key, int(now_ts)),
+        ).fetchone()
+        if not row:
+            return None
+        data = json.loads(row["response_json"])
+        data["cached"] = True
+        data["fetched_at"] = int(row["fetched_at"])
+        return data
+
+
+def set_ti_cache(
+    cache_key: str,
+    provider: str,
+    ioc_type: str,
+    ioc_value: str,
+    status: str,
+    payload: Dict[str, Any],
+    fetched_at: int,
+    expires_at: int,
+) -> None:
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO threat_intel_cache (
+                cache_key, provider, ioc_type, ioc_value, status,
+                response_json, fetched_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                status = excluded.status,
+                response_json = excluded.response_json,
+                fetched_at = excluded.fetched_at,
+                expires_at = excluded.expires_at
+            """,
+            (
+                cache_key,
+                provider[:32],
+                ioc_type[:32],
+                ioc_value[:512],
+                status[:32],
+                json.dumps(payload, default=str),
+                int(fetched_at),
+                int(expires_at),
+            ),
+        )

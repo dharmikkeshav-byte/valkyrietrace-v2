@@ -57,6 +57,19 @@ TOGETHER_BASE_URL = "https://api.together.xyz/v1"
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "").strip()
 OLLAMA_MODEL    = os.getenv("OLLAMA_MODEL", "llama3.1:8b")
+LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "25"))
+LLM_MAX_RETRIES     = int(os.getenv("LLM_MAX_RETRIES", "2"))
+
+# --- Threat Intelligence (Opt-In, Hash-Only by Default) ---
+THREAT_INTEL_ENABLED         = bool(int(os.getenv("THREAT_INTEL_ENABLED", "0")))
+THREAT_INTEL_ALLOW_UPLOAD    = bool(int(os.getenv("THREAT_INTEL_ALLOW_UPLOAD", "0")))
+THREAT_INTEL_ENRICH_IOCS     = bool(int(os.getenv("THREAT_INTEL_ENRICH_IOCS", "0")))
+THREAT_INTEL_TTL_SECONDS     = int(os.getenv("THREAT_INTEL_TTL_SECONDS", "86400"))
+THREAT_INTEL_TIMEOUT_SECONDS = float(os.getenv("THREAT_INTEL_TIMEOUT_SECONDS", "10"))
+VIRUSTOTAL_API_KEY           = os.getenv("VIRUSTOTAL_API_KEY", "").strip()
+VT_RATE_LIMIT_PER_MIN        = int(os.getenv("VT_RATE_LIMIT_PER_MIN", "4"))
+MALWAREBAZAAR_API_KEY        = os.getenv("MALWAREBAZAAR_API_KEY", "").strip()
+MB_RATE_LIMIT_PER_MIN        = int(os.getenv("MB_RATE_LIMIT_PER_MIN", "20"))
 
 
 def llm_provider() -> str:

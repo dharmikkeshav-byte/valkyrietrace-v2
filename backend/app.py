@@ -22,6 +22,7 @@ from analyzers import (
     rule_generator,
     spam_detector,
     static_engine,
+    threat_intel,
 )
 from demo_samples import DEMO_SAMPLES
 from reports import pdf_report
@@ -61,7 +62,14 @@ def _run_pipeline(save_path: Path, analysis_id: str, display_name: str | None = 
     ml_data = anomaly_ml.predict(static_data)
     _strip_internal_fields(static_data)
     spam_data = spam_detector.analyze(save_path, static_data, iocs)
-    ai_data = llm_investigator.investigate(static_data, ml_data, iocs, spam=spam_data)
+    ti_data = threat_intel.enrich(
+        static_data.get("hashes") or {},
+        iocs=iocs,
+        ioc_records=ioc_records,
+    )
+    ai_data = llm_investigator.investigate(
+        static_data, ml_data, iocs, spam=spam_data, threat_intel=ti_data
+    )
 
     mitre_static = mitre_engine.map_static(static_data)
     mitre = mitre_engine.merge(mitre_static, ai_data.get("mitre", []))
@@ -78,6 +86,7 @@ def _run_pipeline(save_path: Path, analysis_id: str, display_name: str | None = 
         "static": static_data,
         "ml": ml_data,
         "spam": spam_data,
+        "threat_intel": ti_data,
         "iocs": iocs,
         "ioc_records": ioc_records,
         "ai": ai_data,
