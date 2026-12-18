@@ -20,6 +20,7 @@
       <a href="/">Workbench</a>
       <a href="/history.html">Hunt History &amp; IOCs</a>
       <a href="#" id="report-link" target="_blank">Open PDF</a>
+      <button type="button" class="btn outline sm" id="mode-toggle-btn">Mode: Beginner</button>
       <span class="status-pill"><span class="status-dot"></span><span id="health-text">Ready</span></span>
     </nav>
   </div>
@@ -30,11 +31,17 @@
   <section class="card">
     <h2 id="file-title">Loading analysis…</h2>
     <div class="muted" id="file-sub"></div>
+    <div id="warnings-banner" class="warn-stack"></div>
     <div class="verdict-grid" id="verdict-grid"></div>
     <div class="actions">
       <a class="btn" id="download-pdf" href="#" target="_blank">Download PDF Dossier</a>
       <a class="btn outline" href="/">Analyze Another File</a>
+      <select id="compare-select" class="input-field" style="max-width:260px;">
+        <option value="">Compare with another analysis…</option>
+      </select>
+      <button type="button" class="btn outline sm" id="compare-run-btn" disabled>Compare</button>
     </div>
+    <div id="compare-panel" style="display:none;margin-top:16px;"></div>
   </section>
 
   <section class="card">
@@ -77,16 +84,25 @@
   <div class="section-grid">
     <section class="card">
       <h2>Suspicious APIs &amp; Script Indicators</h2>
+      <p class="beginner-note muted">Shows APIs imported by the executable separately from API names merely found as text strings.</p>
       <div id="apis-block"><p class="muted">None detected.</p></div>
     </section>
     <section class="card">
-      <h2>Isolation Forest ML Scoring</h2>
+      <h2>ML Scoring &amp; Explainability</h2>
+      <p class="beginner-note muted">Displays which file characteristics pushed the ML score higher or lower, and whether probabilities are calibrated.</p>
       <div class="kv" id="ml-kv"></div>
+      <div id="ml-explain-chart" style="margin-top:12px;"></div>
     </section>
   </div>
 
+  <section class="card" id="ti-card">
+    <h2>External Threat Intelligence</h2>
+    <p class="beginner-note muted">Hash-only external reputation checks (VirusTotal &amp; MalwareBazaar) when explicitly enabled.</p>
+    <div id="ti-block"><p class="muted">Loading threat intelligence…</p></div>
+  </section>
+
   <section class="card">
-    <h2>Process Execution Tree</h2>
+    <h2>Runtime Execution Telemetry</h2>
     <div class="tree-svg-wrap" id="tree-svg"></div>
   </section>
 
@@ -96,7 +112,26 @@
   </section>
 
   <section class="card">
-    <h2>MITRE ATT&amp;CK Coverage</h2>
+    <div class="card-head">
+      <h2>MITRE ATT&amp;CK Coverage</h2>
+      <div class="mitre-filters">
+        <select id="mitre-status-filter" class="input-field">
+          <option value="">All Statuses</option>
+          <option value="confirmed">Confirmed</option>
+          <option value="suspected">Suspected</option>
+          <option value="inferred">Inferred</option>
+        </select>
+        <select id="mitre-conf-filter" class="input-field">
+          <option value="">All Confidence</option>
+          <option value="high">High</option>
+          <option value="medium">Medium</option>
+          <option value="low">Low</option>
+        </select>
+        <select id="mitre-tactic-filter" class="input-field">
+          <option value="">All Tactics</option>
+        </select>
+      </div>
+    </div>
     <div id="mitre-block"><p class="muted">No techniques mapped.</p></div>
   </section>
 
@@ -131,7 +166,7 @@
     <div id="archive-block"></div>
   </section>
 
-  <section class="card">
+  <section class="card adv-only">
     <h2>PE Sections</h2>
     <div id="sections-block"><p class="muted">Not a PE binary.</p></div>
   </section>
@@ -141,7 +176,7 @@
     <ul id="recs"></ul>
   </section>
 
-  <section class="card">
+  <section class="card adv-only">
     <h2>Raw JSON Dossier</h2>
     <button class="btn outline sm" id="toggle-raw">Toggle JSON</button>
     <pre class="code-box" id="raw" style="display:none;margin-top:12px;"></pre>

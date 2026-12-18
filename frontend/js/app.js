@@ -1,4 +1,4 @@
-/* ValkyrieTrace Frontend Application Logic */
+/* ValkyrieTrace Frontend Application Logic (XSS-safe vanilla JS) */
 (() => {
   async function probeHealth() {
     const dot = document.querySelector(".status-dot");
@@ -49,6 +49,52 @@
     return esc(clean);
   }
 
+  function renderCompareResult(el, cmp) {
+    const a = cmp.sample_a || {};
+    const b = cmp.sample_b || {};
+    const d = cmp.score_deltas || {};
+    const ti = cmp.threat_intel_delta || {};
+    const fmtDelta = v => (v > 0 ? `+${v}` : `${v}`);
+    const listPreview = arr => (arr && arr.length) ? arr.slice(0, 12).map(x => `<code>${esc(x)}</code>`).join(" ") : `<span class="muted">None</span>`;
+
+    el.style.display = "block";
+    el.innerHTML = `
+      <div class="compare-box">
+        <div class="card-head" style="margin-bottom:10px;">
+          <h3 style="margin:0;color:#F8FAFC;">Side-by-Side Comparison${cmp.same_sha256 ? ' <span class="pill pill-stage">Identical SHA-256</span>' : ""}</h3>
+          <span class="muted" style="font-size:12px;">Risk delta: ${esc(fmtDelta(d.static_risk_delta ?? 0))} · Size delta: ${esc(fmtDelta(d.size_delta_bytes ?? 0))} B${d.entropy_delta != null ? ` · Entropy delta: ${esc(fmtDelta(d.entropy_delta))}` : ""}</span>
+        </div>
+        <div class="compare-grid">
+          <div class="kv">${kvRows([
+            ["Sample A", a.filename || "—"],
+            ["Verdict / Severity", `${(a.verdict || "unknown").toUpperCase()} / ${(a.severity || "unknown").toUpperCase()}`],
+            ["Static Risk", `${a.static_risk_score ?? 0}/100`],
+            ["ML Score", a.ml_probability != null ? `${Math.round(a.ml_probability * 100)}% (${a.ml_score_type})` : (a.ml_anomaly_score != null ? `Anomaly ${a.ml_anomaly_score}` : "N/A")],
+            ["Threat Intel", `${(ti.status_a || "n/a").toUpperCase()}${ti.family_a ? ` (${ti.family_a})` : ""}`],
+            ["SHA-256", a.sha256 || "—"],
+          ])}</div>
+          <div class="kv">${kvRows([
+            ["Sample B", b.filename || "—"],
+            ["Verdict / Severity", `${(b.verdict || "unknown").toUpperCase()} / ${(b.severity || "unknown").toUpperCase()}`],
+            ["Static Risk", `${b.static_risk_score ?? 0}/100`],
+            ["ML Score", b.ml_probability != null ? `${Math.round(b.ml_probability * 100)}% (${b.ml_score_type})` : (b.ml_anomaly_score != null ? `Anomaly ${b.ml_anomaly_score}` : "N/A")],
+            ["Threat Intel", `${(ti.status_b || "n/a").toUpperCase()}${ti.family_b ? ` (${ti.family_b})` : ""}`],
+            ["SHA-256", b.sha256 || "—"],
+          ])}</div>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Dimension</th><th>Shared</th><th>Only in A</th><th>Only in B</th></tr></thead>
+            <tbody>
+              <tr><td class="nowrap"><strong>APIs</strong></td><td class="cell-break">${listPreview(cmp.apis?.shared)}</td><td class="cell-break">${listPreview(cmp.apis?.only_a)}</td><td class="cell-break">${listPreview(cmp.apis?.only_b)}</td></tr>
+              <tr><td class="nowrap"><strong>IOCs</strong></td><td class="cell-break">${listPreview(cmp.iocs?.shared)}</td><td class="cell-break">${listPreview(cmp.iocs?.only_a)}</td><td class="cell-break">${listPreview(cmp.iocs?.only_b)}</td></tr>
+              <tr><td class="nowrap"><strong>MITRE</strong></td><td class="cell-break">${listPreview(cmp.mitre?.shared)}</td><td class="cell-break">${listPreview(cmp.mitre?.only_a)}</td><td class="cell-break">${listPreview(cmp.mitre?.only_b)}</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>`;
+  }
+
   /* ------------- Workbench / Index Page ------------- */
   const dz = document.getElementById("dropzone");
   if (dz) {
@@ -57,8 +103,14 @@
     const analyzeBtn = document.getElementById("analyze-btn");
     const resetBtn = document.getElementById("reset-btn");
     const loader = document.getElementById("loader");
+    const progressFill = document.getElementById("progress-fill");
+    const statusLine = document.getElementById("job-status-line");
     const errBox = document.getElementById("error");
     const stepEls = [...document.querySelectorAll("#steps .step")];
+    const stageOrder = [
+      "static_parsing", "ioc_extraction", "ml_scoring",
+      "threat_intel", "ai_investigation", "mitre_mapping", "report_generation", "completed",
+    ];
     let chosen = null;
 
     function setFile(f) {
@@ -87,23 +139,40 @@
       errBox.style.display = "none";
     });
 
-    function animateProgress() {
-      const order = ["hash", "static", "ml", "ai", "report"];
-      let idx = 0;
-      const paint = () => {
-        stepEls.forEach(el => {
-          el.classList.remove("now", "done");
-          const k = el.dataset.step;
-          const pos = order.indexOf(k);
-          if (pos < idx) el.classList.add("done");
-          else if (pos === idx) el.classList.add("now");
-        });
-      };
-      paint();
-      return setInterval(() => {
-        idx = Math.min(idx + 1, order.length - 1);
-        paint();
-      }, 900);
+    function paintStage(stage, pct) {
+      if (progressFill) progressFill.style.width = `${Math.max(8, Math.min(100, Number(pct) || 8))}%`;
+      if (statusLine) statusLine.textContent = `Backend stage: ${String(stage || "queued").replace(/_/g, " ")} (${pct || 0}%)`;
+      const idx = stageOrder.indexOf(stage);
+      stepEls.forEach(el => {
+        el.classList.remove("now", "done");
+        const pos = stageOrder.indexOf(el.dataset.step);
+        if (idx === -1) return;
+        if (pos < idx || stage === "completed") el.classList.add("done");
+        else if (pos === idx) el.classList.add("now");
+      });
+    }
+
+    async function pollJob(jobId) {
+      const deadline = Date.now() + 180000;
+      while (Date.now() < deadline) {
+        const r = await fetch(`/api/jobs/${encodeURIComponent(jobId)}?include_result=1`);
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+        paintStage(j.stage, j.progress_pct);
+        if (j.status === "completed") {
+          if (j.result) {
+            sessionStorage.setItem("valkyrie:last", JSON.stringify(j.result));
+          }
+          sessionStorage.setItem("valkyrie:lastId", j.analysis_id);
+          location.href = `/analysis.html?id=${encodeURIComponent(j.analysis_id)}`;
+          return;
+        }
+        if (j.status === "failed") {
+          throw new Error(j.error || "Analysis job failed");
+        }
+        await new Promise(res => setTimeout(res, 350));
+      }
+      throw new Error("Analysis polling timed out");
     }
 
     async function handleSubmission(url, fetchOpts) {
@@ -111,17 +180,20 @@
       analyzeBtn.disabled = true;
       resetBtn.disabled = true;
       loader.classList.add("visible");
-      const timer = animateProgress();
+      paintStage("static_parsing", 5);
       try {
-        const r = await fetch(url, fetchOpts);
+        const sep = url.includes("?") ? "&" : "?";
+        const r = await fetch(`${url}${sep}async=1`, fetchOpts);
         const j = await r.json();
-        clearInterval(timer);
         if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+        if (j.job_id) {
+          await pollJob(j.job_id);
+          return;
+        }
         sessionStorage.setItem("valkyrie:last", JSON.stringify(j));
         sessionStorage.setItem("valkyrie:lastId", j.analysis_id);
-        location.href = `/analysis.html?id=${j.analysis_id}`;
+        location.href = `/analysis.html?id=${encodeURIComponent(j.analysis_id)}`;
       } catch (err) {
-        clearInterval(timer);
         loader.classList.remove("visible");
         errBox.textContent = "Analysis failed: " + err.message;
         errBox.style.display = "block";
@@ -153,7 +225,7 @@
         `).join("");
         grid.querySelectorAll("[data-demo]").forEach(btn => {
           btn.addEventListener("click", () => {
-            handleSubmission(`/api/analyze-demo/${btn.dataset.demo}`, { method: "POST" });
+            handleSubmission(`/api/analyze-demo/${encodeURIComponent(btn.dataset.demo)}`, { method: "POST" });
           });
         });
       } catch {
@@ -162,8 +234,30 @@
     })();
   }
 
+  /* ------------- Beginner / Advanced Mode ------------- */
+  function initViewMode() {
+    const btn = document.getElementById("mode-toggle-btn");
+    const apply = mode => {
+      const m = mode === "advanced" ? "advanced" : "beginner";
+      document.body.classList.remove("mode-beginner", "mode-advanced");
+      document.body.classList.add(`mode-${m}`);
+      if (btn) btn.textContent = `Mode: ${m === "advanced" ? "Advanced" : "Beginner"}`;
+      try { localStorage.setItem("valkyrie:viewMode", m); } catch {}
+    };
+    let saved = "beginner";
+    try { saved = localStorage.getItem("valkyrie:viewMode") || "beginner"; } catch {}
+    apply(saved);
+    if (btn) {
+      btn.addEventListener("click", () => {
+        const next = document.body.classList.contains("mode-advanced") ? "beginner" : "advanced";
+        apply(next);
+      });
+    }
+  }
+
   /* ------------- Analysis Page ------------- */
   window.renderAnalysisPage = async function () {
+    initViewMode();
     const params = new URLSearchParams(location.search);
     const id = params.get("id") || sessionStorage.getItem("valkyrie:lastId");
     if (!id) {
@@ -177,7 +271,7 @@
       if (cached) data = JSON.parse(cached);
     } catch { /* ignore */ }
     if (!data || data.analysis_id !== id) {
-      const r = await fetch(`/api/analysis/${id}`);
+      const r = await fetch(`/api/analysis/${encodeURIComponent(id)}`);
       if (!r.ok) {
         document.getElementById("file-title").textContent = "Analysis not found.";
         return;
@@ -185,27 +279,53 @@
       data = await r.json();
     }
 
-    const { static: stat, ml, ai, mitre, iocs, rules } = data;
-    const reportUrl = `/api/report/${id}`;
+    const stat = data.static || {};
+    const ml = data.ml || {};
+    const ai = data.ai || {};
+    const mitre = data.mitre || [];
+    const iocs = data.iocs || {};
+    const iocRecords = data.ioc_records || [];
+    const rules = data.rules || {};
+    const ti = data.threat_intel || null;
+
+    const reportUrl = `/api/report/${encodeURIComponent(id)}`;
     document.getElementById("download-pdf").href = reportUrl;
     document.getElementById("report-link").href = reportUrl;
 
-    document.getElementById("file-title").textContent = stat.filename;
+    document.getElementById("file-title").textContent = stat.filename || "Sample";
     document.getElementById("file-sub").textContent =
-      `ID ${id} · ${stat.filetype} · ${stat.size_bytes.toLocaleString()} bytes · ${data.elapsed_seconds}s`;
+      `ID ${id} · ${stat.filetype || "unknown"} · ${Number(stat.size_bytes || 0).toLocaleString()} bytes · ${data.elapsed_seconds ?? 0}s`;
+
+    renderWarningsBanner(stat, ml, ai);
 
     const verdictCls = "v-" + (ai.verdict || "");
     const sevCls = "v-" + (ai.severity || "");
-    const mlPct = ml?.malicious_probability == null ? "N/A" : `${Math.round(ml.malicious_probability * 100)}%`;
+    const isCal = Boolean(ml.probability_calibrated);
+    const calProb = ml.calibrated_probability ?? ml.malicious_probability;
+    let mlLabel = "ML Anomaly";
+    let mlVal = "N/A";
+    let mlCls = "";
+    if (isCal && calProb != null) {
+      mlLabel = "Calibrated ML";
+      mlVal = `${Math.round(calProb * 100)}%`;
+      mlCls = calProb >= 0.65 ? "v-high" : "";
+    } else if (ml.anomaly_score != null) {
+      mlVal = String(ml.anomaly_score);
+      mlCls = ml.is_anomaly ? "v-suspicious" : "";
+    } else if (calProb != null) {
+      mlVal = `${Math.round(calProb * 100)}%`;
+      mlCls = calProb >= 0.65 ? "v-high" : "";
+    }
+
     const riskTxt = stat.static_risk_score == null ? "N/A" : `${stat.static_risk_score}/100`;
     document.getElementById("verdict-grid").innerHTML = [
       ["Verdict", (ai.verdict || "unknown").toUpperCase(), verdictCls],
       ["Severity", (ai.severity || "unknown").toUpperCase(), sevCls],
       ["Confidence", `${Math.round((ai.confidence || 0) * 100)}%`, ""],
       ["Static Risk", riskTxt, (stat.static_risk_score || 0) >= 55 ? "v-high" : ""],
-      ["ML Anomaly", mlPct, (ml?.malicious_probability || 0) >= 0.65 ? "v-high" : ""],
+      [mlLabel, mlVal, mlCls],
     ].map(([l, v, c]) =>
-      `<div class="verdict-cell"><div class="label">${esc(l)}</div><div class="value ${c}">${esc(v)}</div></div>`
+      `<div class="verdict-cell"><div class="label">${esc(l)}</div><div class="value ${esc(c)}">${esc(v)}</div></div>`
     ).join("");
 
     document.getElementById("exec-summary").textContent = ai.executive_summary || "—";
@@ -217,9 +337,9 @@
     const fmtEnt = v => v == null ? "N/A" : `${v} / 8.0`;
 
     const metaRows = [
-      ["Filename", stat.filename],
-      ["Type", `${stat.filetype}${stat.mime_type ? ` (${stat.mime_type})` : ""}`],
-      ["Size", `${stat.size_bytes.toLocaleString()} bytes`],
+      ["Filename", stat.filename || "—"],
+      ["Type", `${stat.filetype || "unknown"}${stat.mime_type ? ` (${stat.mime_type})` : ""}`],
+      ["Size", `${Number(stat.size_bytes || 0).toLocaleString()} bytes`],
     ];
     if (isArch) {
       metaRows.push(["Outer Archive Entropy", fmtEnt(outerEnt)]);
@@ -237,6 +357,12 @@
       ["AI Engine", ai._provider || "heuristic"],
       ["Family", ai.malware_family || "—"],
     );
+    if (stat.pe?.is_pe) {
+      if (stat.pe.has_overlay) {
+        metaRows.push(["PE Overlay", `offset=${stat.pe.overlay_offset}, size=${Number(stat.pe.overlay_size || 0).toLocaleString()} B, entropy=${stat.pe.overlay_entropy}`]);
+      }
+      metaRows.push(["PE Signature", stat.pe.signature_note || (stat.pe.has_signature ? "Present (unverified)" : "None")]);
+    }
     if (stat.pdf?.is_pdf) {
       const cs = stat.pdf.compressed_streams || {};
       const prims = Object.entries(stat.pdf.primitives || {}).map(([k, v]) => `${k}(${v})`).join(", ");
@@ -251,14 +377,16 @@
     renderEntropySvg(stat.entropy_profile || []);
     renderApisAndScripts(stat);
     renderMlPanel(ml);
-    renderProcessTreeSvg(ai.process_tree || []);
+    renderThreatIntel(ti);
+    renderProcessTreeSvg(ai);
     renderAttackChain(ai.attack_chain || []);
     renderSpam(data.spam);
     renderArchive(stat.archive);
-    renderMitre(mitre || []);
-    renderRules(rules || {});
-    renderIocs(iocs || {});
+    renderMitre(mitre);
+    renderRules(rules);
+    renderIocs(iocs, iocRecords);
     renderPeSections(stat.pe?.sections || []);
+    initAnalysisComparison(id);
 
     const recs = ai.recommendations || [];
     document.getElementById("recs").innerHTML = recs.length
@@ -273,6 +401,60 @@
 
     initChat(id);
   };
+
+  function renderWarningsBanner(stat, ml, ai) {
+    const el = document.getElementById("warnings-banner");
+    if (!el) return;
+    const banners = [];
+    if (!ai?.runtime_behavior_available) {
+      banners.push(`<div class="warn-banner info">Static Analysis Only: ${esc(ai?.dynamic_trace_note || "No runtime execution data available.")}</div>`);
+    }
+    if (ml?.is_prototype) {
+      banners.push(`<div class="warn-banner">Prototype ML Notice: Unsupervised Isolation Forest baseline trained on synthetic data — anomaly scores are NOT calibrated malware probabilities.</div>`);
+    }
+    if (stat?.pe?.has_signature && !stat?.pe?.signature_verified) {
+      banners.push(`<div class="warn-banner">${esc(stat.pe.signature_note || "Authenticode directory present; cryptographic verification is not performed offline.")}</div>`);
+    }
+    if (stat?.archive?.has_unscanned_entries || stat?.archive?.has_encrypted_entries) {
+      banners.push(`<div class="warn-banner">Unscanned Archive Entries: One or more inner entries could not be decrypted or extracted for inspection.</div>`);
+    }
+    el.innerHTML = banners.join("");
+  }
+
+  async function initAnalysisComparison(currentId) {
+    const sel = document.getElementById("compare-select");
+    const btn = document.getElementById("compare-run-btn");
+    const panel = document.getElementById("compare-panel");
+    if (!sel || !btn || !panel) return;
+    try {
+      const r = await fetch("/api/history?limit=40");
+      const j = await r.json();
+      const others = (j.items || []).filter(it => it.analysis_id !== currentId);
+      others.forEach(it => {
+        const opt = document.createElement("option");
+        opt.value = it.analysis_id;
+        opt.textContent = `${it.filename} (${(it.verdict || "?").toUpperCase()})`;
+        sel.appendChild(opt);
+      });
+    } catch { /* ignore */ }
+
+    sel.addEventListener("change", () => { btn.disabled = !sel.value; });
+    btn.addEventListener("click", async () => {
+      if (!sel.value) return;
+      btn.disabled = true;
+      try {
+        const r = await fetch(`/api/compare?a=${encodeURIComponent(currentId)}&b=${encodeURIComponent(sel.value)}`);
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+        renderCompareResult(panel, j);
+      } catch (err) {
+        panel.style.display = "block";
+        panel.innerHTML = `<div class="error-box">${esc(err.message)}</div>`;
+      } finally {
+        btn.disabled = !sel.value;
+      }
+    });
+  }
 
   function renderEntropySvg(chunks) {
     const el = document.getElementById("entropy-chart");
@@ -289,7 +471,7 @@
       const y = h - pad - bh;
       const fill = c.entropy >= 7.2 ? "#F87171" : c.entropy >= 6.0 ? "#FBBF24" : "#38BDF8";
       return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="2" fill="${fill}">
-        <title>Offset ${c.offset_pct}%: ${c.entropy}</title></rect>`;
+        <title>Offset ${esc(c.offset_pct)}%: ${esc(c.entropy)}</title></rect>`;
     }).join("");
     el.innerHTML = `
       <svg viewBox="0 0 ${w} ${h}" width="100%" style="max-height:175px;">
@@ -302,38 +484,118 @@
   }
 
   function renderApisAndScripts(stat) {
-    const apis = stat.suspicious_apis || [];
+    const impApis = stat.imported_apis || [];
+    const strApis = stat.string_apis || [];
+    const combos = stat.api_combinations || [];
+    const legacyApis = stat.suspicious_apis || [];
     const scripts = stat.script_indicators || [];
     const block = document.getElementById("apis-block");
-    if (!apis.length && !scripts.length) return;
+    if (!impApis.length && !strApis.length && !legacyApis.length && !scripts.length && !combos.length) return;
+
+    const comboHtml = combos.length ? `
+      <div style="margin-bottom:10px;">
+        ${combos.map(c => `<div class="warn-banner"><strong>${esc(c.name)}</strong> (${esc(c.mitre_id)}) — ${esc((c.apis || []).map(a => `${a.api} [${(a.sources || []).join("/")}]`).join(", "))}</div>`).join("")}
+      </div>` : "";
+
+    const apiRows = (impApis.length || strApis.length)
+      ? [
+          ...impApis.map(a => `<tr><td class="nowrap"><code>${esc(a.api)}</code></td><td class="nowrap"><span class="pill pill-suspected">pe_import</span></td><td class="cell-break">${esc(a.dll ? a.dll + ": " : "")}${esc(a.reason)}</td></tr>`),
+          ...strApis.map(a => `<tr><td class="nowrap"><code>${esc(a.api)}</code></td><td class="nowrap"><span class="pill pill-inferred">string_match</span></td><td class="cell-break">${esc(a.reason)}</td></tr>`),
+        ]
+      : legacyApis.map(a => `<tr><td class="nowrap"><code>${esc(a.api)}</code></td><td class="nowrap"><span class="pill pill-stage">${esc(a.source || "legacy")}</span></td><td class="cell-break">${esc(a.reason)}</td></tr>`);
+
     const rows = [
-      ...scripts.map(s => `<tr><td class="nowrap"><span class="pill pill-stage">${esc(s.indicator)}</span></td><td class="cell-break">${esc(s.reason)} <code>${esc(s.match)}</code></td></tr>`),
-      ...apis.map(a => `<tr><td class="nowrap"><code>${esc(a.api)}</code></td><td class="cell-break">${esc(a.reason)}</td></tr>`),
+      ...scripts.map(s => `<tr><td class="nowrap"><span class="pill pill-stage">${esc(s.indicator)}</span></td><td class="nowrap"><span class="pill pill-confirmed">static</span></td><td class="cell-break">${esc(s.reason)} <code>${esc(s.match)}</code></td></tr>`),
+      ...apiRows,
     ].join("");
-    block.innerHTML = `<div class="table-wrap"><table class="table"><thead><tr><th>Indicator / API</th><th>Context</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+    block.innerHTML = `${comboHtml}<div class="table-wrap"><table class="table"><thead><tr><th>Indicator / API</th><th>Source</th><th>Context</th></tr></thead><tbody>${rows}</tbody></table></div>`;
   }
 
   function renderMlPanel(ml) {
     const mf = ml?.features || {};
     const mm = ml?.metrics || {};
-    const pct = v => v == null ? "n/a" : `${Math.round(v * 100)}%`;
-    document.getElementById("ml-kv").innerHTML = kvRows([
+    const isCal = Boolean(ml?.probability_calibrated);
+    const calP = ml?.calibrated_probability ?? (isCal ? ml?.malicious_probability : null);
+    const rows = [
       ["Algorithm", ml?.model_algorithm || "—"],
+      ["Score Type", ml?.score_type || (isCal ? "calibrated_malware_probability" : "unsupervised_anomaly_score")],
+      ["Calibrated", isCal ? "Yes" : "No (anomaly/heuristic score only)"],
+      ["Dataset / Provenance", ml?.dataset_source || (ml?.is_prototype ? "synthetic_prototype" : "—")],
       ["Label", ml?.label || "—"],
-      ["Malicious Prob.", pct(ml?.malicious_probability)],
+      ["Calibrated Prob.", calP == null ? "N/A (uncalibrated)" : `${Math.round(calP * 100)}%`],
       ["Anomaly Score", ml?.anomaly_score == null ? "n/a" : `${ml.anomaly_score} (thresh ${ml.threshold})`],
-      ["Outlier Flag", ml?.is_anomaly ? "YES (anomalous)" : "No"],
-      ["Validation AUC", mm.test_auc ?? "—"],
-      ["Suspicious APIs", mf.suspicious_api_count ?? 0],
-      ["Script Indicators", mf.script_indicator_count ?? 0],
-      ["Max Sec. Entropy", mf.max_section_entropy ?? 0],
-    ]);
+      ["Validation / Test AUC", mm.roc_auc ?? mm.test_auc ?? "—"],
+    ];
+    if (mm.pr_auc != null || mm.f1 != null) {
+      rows.push(["PR-AUC / F1", `PR-AUC=${mm.pr_auc ?? "—"} · F1=${mm.f1 ?? "—"}`]);
+    }
+    rows.push(["Max Sec. Entropy", mf.max_section_entropy ?? 0]);
+    document.getElementById("ml-kv").innerHTML = kvRows(rows);
+
+    const exEl = document.getElementById("ml-explain-chart");
+    if (!exEl) return;
+    const explanations = ml?.explanations || [];
+    if (!explanations.length) {
+      exEl.innerHTML = `<p class="muted" style="font-size:12px;">No per-feature attribution available for this artifact type.</p>`;
+      return;
+    }
+    const maxMag = Math.max(0.01, ...explanations.map(e => Math.abs(Number(e.contribution ?? e.z_score ?? 0))));
+    const barRows = explanations.slice(0, 8).map(e => {
+      const raw = Number(e.contribution ?? e.z_score ?? 0);
+      const wPct = Math.max(4, Math.min(100, Math.round((Math.abs(raw) / maxMag) * 100)));
+      const isRisk = e.direction === "malicious" || e.direction === "anomalous_deviation";
+      const valLabel = e.z_score != null ? `z=${e.z_score}` : `${raw >= 0 ? "+" : ""}${raw}`;
+      return `
+        <div class="explain-row">
+          <div class="cell-break"><code>${esc(e.feature)}</code> <span class="muted adv-only">(${esc(e.value)})</span></div>
+          <div class="explain-bar-track"><div class="explain-bar-fill ${isRisk ? "pos" : "neg"}" style="width:${wPct}%"></div></div>
+          <div class="right nowrap">${esc(valLabel)}</div>
+        </div>`;
+    }).join("");
+    exEl.innerHTML = `<div class="explain-wrap"><div class="muted" style="font-size:11.5px;margin-bottom:6px;">Top Feature Contributions (red = risk/deviation, green = benign/baseline)</div>${barRows}</div>`;
   }
 
-  function renderProcessTreeSvg(tree) {
+  function renderThreatIntel(ti) {
+    const el = document.getElementById("ti-block");
+    if (!el) return;
+    if (!ti) {
+      el.innerHTML = `<p class="muted">No threat intelligence metadata recorded (legacy analysis record).</p>`;
+      return;
+    }
+    const provs = ti.providers || {};
+    const vt = provs.virustotal || { status: ti.status || "disabled" };
+    const mb = provs.malwarebazaar || { status: ti.status || "disabled" };
+    const pill = s => `<span class="pill pill-${esc(s || "disabled")}">${esc((s || "disabled").toUpperCase())}</span>`;
+    const vtDetail = vt.status === "ok"
+      ? `Malicious: ${vt.malicious_count ?? 0}/${vt.total_engines ?? 0}${vt.malware_family ? ` · Family: ${vt.malware_family}` : ""}${vt.cached ? " · cached" : ""}`
+      : (vt.error || (vt.status === "disabled" ? "Disabled (opt-in via THREAT_INTEL_ENABLED=1)" : "No detections or unconfigured"));
+    const mbDetail = mb.status === "ok"
+      ? `Family: ${mb.malware_family || "Unknown"}${mb.first_seen ? ` · First seen: ${mb.first_seen}` : ""}${mb.cached ? " · cached" : ""}`
+      : (mb.error || (mb.status === "disabled" ? "Disabled (hash-only mode)" : "Not found or unconfigured"));
+
+    el.innerHTML = `
+      <div class="ti-grid">
+        <div class="ti-card-item">
+          <h3>Overall Status ${pill(ti.status)}</h3>
+          <div class="muted" style="font-size:12.5px;">Mode: ${ti.hash_lookup_only !== false ? "Hash-only (no sample upload)" : "Upload allowed"}</div>
+          <div class="muted" style="font-size:12.5px;">Known Malicious: <strong>${ti.is_known_malicious ? "YES" : "No"}</strong></div>
+        </div>
+        <div class="ti-card-item">
+          <h3>VirusTotal v3 ${pill(vt.status)}</h3>
+          <div class="muted cell-break" style="font-size:12.5px;">${esc(vtDetail)}</div>
+        </div>
+        <div class="ti-card-item">
+          <h3>MalwareBazaar ${pill(mb.status)}</h3>
+          <div class="muted cell-break" style="font-size:12.5px;">${esc(mbDetail)}</div>
+        </div>
+      </div>`;
+  }
+
+  function renderProcessTreeSvg(ai) {
     const el = document.getElementById("tree-svg");
-    if (!tree.length) {
-      el.innerHTML = `<p class="muted">No process tree nodes.</p>`;
+    const tree = ai?.process_tree || [];
+    if (!ai?.runtime_behavior_available || !tree.length) {
+      el.innerHTML = `<p class="muted">${esc(ai?.dynamic_trace_note || "No runtime execution data available — static analysis only.")}</p>`;
       return;
     }
     const adj = {}, parents = new Set(), children = new Set();
@@ -402,11 +664,12 @@
     if (!chain.length) return;
     document.getElementById("chain-block").innerHTML = `
       <div class="table-wrap"><table class="table">
-        <thead><tr><th>#</th><th>Stage</th><th>Action</th><th>Evidence</th></tr></thead>
+        <thead><tr><th>#</th><th>Stage</th><th>Status</th><th>Action</th><th>Evidence</th></tr></thead>
         <tbody>${chain.map(c => `
           <tr>
             <td class="nowrap">${esc(c.step)}</td>
             <td class="nowrap"><span class="pill pill-stage">${esc(c.stage)}</span></td>
+            <td class="nowrap"><span class="pill pill-${esc(c.status === "observed_static" ? "confirmed" : "inferred")}">${esc(c.status || "inferred")}</span></td>
             <td>${esc(c.action)}</td>
             <td class="cell-break">${esc(c.evidence)}</td>
           </tr>`).join("")}
@@ -469,13 +732,13 @@
           return `
           <tr>
             <td class="cell-break"><code>${esc(c.path)}</code></td>
-            <td class="nowrap"><span class="pill ${pillCls}">${esc(st.toUpperCase())}</span></td>
+            <td class="nowrap"><span class="pill ${esc(pillCls)}">${esc(st.toUpperCase())}</span></td>
             <td class="cell-break">${esc(detail)}</td>
             <td class="cell-break"><code>${esc(c.sha256 ? c.sha256.slice(0, 16) + "…" : "N/A")}</code></td>
-            <td class="right nowrap">${(c.size_bytes || 0).toLocaleString()} B</td>
-            <td class="right nowrap">${c.entropy == null ? "N/A" : c.entropy}</td>
-            <td class="right nowrap">${c.static_risk_score == null ? "N/A" : c.static_risk_score + "/100"}</td>
-            <td class="right nowrap">${c.ml_probability == null ? "N/A" : Math.round(c.ml_probability * 100) + "%"}</td>
+            <td class="right nowrap">${Number(c.size_bytes || 0).toLocaleString()} B</td>
+            <td class="right nowrap">${esc(c.entropy == null ? "N/A" : c.entropy)}</td>
+            <td class="right nowrap">${esc(c.static_risk_score == null ? "N/A" : c.static_risk_score + "/100")}</td>
+            <td class="right nowrap">${esc(c.ml_probability == null ? "N/A" : Math.round(c.ml_probability * 100) + "%")}</td>
           </tr>`;
         }).join("")}
         </tbody>
@@ -483,19 +746,64 @@
   }
 
   function renderMitre(mitre) {
+    const block = document.getElementById("mitre-block");
     if (!mitre.length) return;
-    document.getElementById("mitre-block").innerHTML = `
-      <div class="table-wrap"><table class="table">
-        <thead><tr><th>Tactic</th><th>ID</th><th>Technique</th><th>Evidence</th></tr></thead>
-        <tbody>${mitre.map(m => `
-          <tr>
-            <td class="nowrap"><span class="pill pill-tactic">${esc(m.tactic)}</span></td>
-            <td class="nowrap"><a href="https://attack.mitre.org/techniques/${esc((m.id || "").replace(".", "/"))}" target="_blank" rel="noopener">${esc(m.id)}</a></td>
-            <td>${esc(m.name)}</td>
-            <td class="cell-break">${esc(m.evidence)}</td>
-          </tr>`).join("")}
-        </tbody>
-      </table></div>`;
+    const statusSel = document.getElementById("mitre-status-filter");
+    const confSel = document.getElementById("mitre-conf-filter");
+    const tacticSel = document.getElementById("mitre-tactic-filter");
+    if (tacticSel) {
+      const tactics = [...new Set(mitre.map(m => m.tactic).filter(Boolean))].sort();
+      tactics.forEach(t => {
+        const opt = document.createElement("option");
+        opt.value = t;
+        opt.textContent = t;
+        tacticSel.appendChild(opt);
+      });
+    }
+
+    const paint = () => {
+      const stFilter = statusSel ? statusSel.value : "";
+      const cfFilter = confSel ? confSel.value : "";
+      const tcFilter = tacticSel ? tacticSel.value : "";
+      const filtered = mitre.filter(m => {
+        const st = m.detection_status || "inferred";
+        const cf = m.confidence || "low";
+        const tc = m.tactic || "";
+        return (!stFilter || st === stFilter) && (!cfFilter || cf === cfFilter) && (!tcFilter || tc === tcFilter);
+      });
+      if (!filtered.length) {
+        block.innerHTML = `<p class="muted">No MITRE techniques match the selected filters.</p>`;
+        return;
+      }
+      block.innerHTML = `
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>Tactic</th><th>ID</th><th>Technique</th><th>Status</th><th>Conf.</th><th>Evidence &amp; Source</th></tr></thead>
+          <tbody>${filtered.map(m => {
+            const st = m.detection_status || "inferred";
+            const cf = m.confidence || "—";
+            const src = m.evidence_source || "static";
+            const tidPath = encodeURIComponent(String(m.id || "").replace(".", "/")).replace(/%2F/gi, "/");
+            return `
+            <tr>
+              <td class="nowrap"><span class="pill pill-tactic">${esc(m.tactic)}</span></td>
+              <td class="nowrap"><a href="https://attack.mitre.org/techniques/${tidPath}" target="_blank" rel="noopener">${esc(m.id)}</a></td>
+              <td>${esc(m.name)}</td>
+              <td class="nowrap"><span class="pill pill-${esc(st)}">${esc(st)}</span></td>
+              <td class="nowrap">${esc(cf)}</td>
+              <td class="cell-break">
+                <details>
+                  <summary style="cursor:pointer;"><span class="pill pill-stage">${esc(src)}</span> ${esc(String(m.evidence || "").slice(0, 68))}${String(m.evidence || "").length > 68 ? "…" : ""}</summary>
+                  <div class="mitre-evidence-box">${esc(m.evidence)}</div>
+                </details>
+              </td>
+            </tr>`;
+          }).join("")}
+          </tbody>
+        </table></div>`;
+    };
+
+    paint();
+    [statusSel, confSel, tacticSel].forEach(el => { if (el) el.addEventListener("change", paint); });
   }
 
   function renderRules(rules) {
@@ -516,15 +824,20 @@
     });
   }
 
-  function renderIocs(iocs) {
+  function renderIocs(iocs, iocRecords) {
     const labels = {
-      urls: "URLs", domains: "Domains", ipv4: "IPv4 Addresses", emails: "Emails",
+      urls: "URLs", domains: "Domains", ipv4: "IPv4 Addresses", ipv6: "IPv6 Addresses", emails: "Emails",
       btc: "Bitcoin Wallets", eth: "Ethereum Wallets", registry: "Registry Keys",
       filepaths: "File Paths", mutexes: "Mutexes", base64_blobs: "Base64 Payloads",
     };
     let isDefanged = false;
     const block = document.getElementById("iocs-block");
     const btn = document.getElementById("defang-btn");
+
+    const recMap = {};
+    (iocRecords || []).forEach(r => {
+      recMap[`${r.type}:${r.value}`] = r;
+    });
 
     const paint = () => {
       const groups = [];
@@ -533,8 +846,15 @@
         if (!items.length) continue;
         groups.push(`
           <div class="ioc-group">
-            <h3>${labels[k]} (${items.length})</h3>
-            <ul>${items.map(v => `<li>${esc(isDefanged && (k === "urls" || k === "domains" || k === "ipv4") ? defang(v) : v)}</li>`).join("")}</ul>
+            <h3>${esc(labels[k])} (${items.length})</h3>
+            <ul>${items.map(v => {
+              const disp = isDefanged && (k === "urls" || k === "domains" || k === "ipv4") ? defang(v) : v;
+              const rec = recMap[`${k}:${v}`];
+              const metaHtml = rec
+                ? ` <span class="pill pill-${esc(rec.classification === "confirmed_malicious" ? "malicious" : (rec.classification === "flagged_suspicious" ? "suspicious" : "extracted"))}">${esc(rec.classification)}</span> <span class="muted adv-only">(${esc(rec.source)}, ${esc(rec.confidence)}${rec.defanged ? `, raw: ${esc(rec.raw)}` : ""})</span>`
+                : "";
+              return `<li>${esc(disp)}${metaHtml}</li>`;
+            }).join("")}</ul>
           </div>`);
       }
       block.innerHTML = groups.length
@@ -557,9 +877,9 @@
         <tbody>${sections.map(s => `
           <tr>
             <td>${esc(s.name)}</td>
-            <td class="right">${s.virtual_size.toLocaleString()}</td>
-            <td class="right">${s.raw_size.toLocaleString()}</td>
-            <td class="right">${s.entropy}</td>
+            <td class="right">${Number(s.virtual_size || 0).toLocaleString()}</td>
+            <td class="right">${Number(s.raw_size || 0).toLocaleString()}</td>
+            <td class="right">${esc(s.entropy)}</td>
             <td class="nowrap">${esc(s.characteristics)}${s.rwx ? ' <span class="pill pill-malicious">RWX</span>' : ""}</td>
           </tr>`).join("")}
         </tbody>
@@ -598,7 +918,7 @@
       const d = document.createElement("div");
       d.className = `chat-msg chat-${role}`;
       const who = role === "user" ? "Analyst" : "ValkyrieTrace AI";
-      d.innerHTML = `<div class="chat-meta">${who}${prov ? ` · ${esc(prov)}` : ""}</div><div class="chat-body">${md(content)}</div>`;
+      d.innerHTML = `<div class="chat-meta">${esc(who)}${prov ? ` · ${esc(prov)}` : ""}</div><div class="chat-body">${md(content)}</div>`;
       win.appendChild(d);
       win.scrollTop = win.scrollHeight;
       return d;
@@ -606,7 +926,7 @@
 
     (async () => {
       try {
-        const r = await fetch(`/api/chat/${aid}`);
+        const r = await fetch(`/api/chat/${encodeURIComponent(aid)}`);
         const j = await r.json();
         (j.messages || []).forEach(m => addBubble(m.role, m.content, m.provider));
       } catch {}
@@ -619,7 +939,7 @@
       busy = true; send.disabled = true;
       const wait = addBubble("assistant", "_Investigating dossier…_", "");
       try {
-        const r = await fetch(`/api/chat/${aid}`, {
+        const r = await fetch(`/api/chat/${encodeURIComponent(aid)}`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ message: q }),
@@ -641,7 +961,7 @@
     form.addEventListener("submit", e => { e.preventDefault(); ask(text.value); });
     text.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask(text.value); } });
     clear.addEventListener("click", async () => {
-      await fetch(`/api/chat/${aid}`, { method: "DELETE" });
+      await fetch(`/api/chat/${encodeURIComponent(aid)}`, { method: "DELETE" });
       win.querySelectorAll(".chat-msg").forEach(n => n.remove());
       if (empty) empty.style.display = "";
     });
@@ -654,7 +974,30 @@
     const meta = document.getElementById("db-meta");
     const searchEl = document.getElementById("history-search");
     const filterBtns = [...document.querySelectorAll("[data-verdict]")];
+    const cmpBtn = document.getElementById("compare-selected-btn");
+    const cmpPanel = document.getElementById("history-compare-panel");
     let currentVerdict = "";
+    let selectedIds = [];
+
+    function updateCompareBtn() {
+      if (!cmpBtn) return;
+      cmpBtn.textContent = `Compare Selected (${selectedIds.length}/2)`;
+      cmpBtn.disabled = selectedIds.length !== 2;
+    }
+
+    if (cmpBtn && cmpPanel) {
+      cmpBtn.addEventListener("click", async () => {
+        if (selectedIds.length !== 2) return;
+        const r = await fetch(`/api/compare?a=${encodeURIComponent(selectedIds[0])}&b=${encodeURIComponent(selectedIds[1])}`);
+        const j = await r.json();
+        if (!r.ok) {
+          cmpPanel.style.display = "block";
+          cmpPanel.innerHTML = `<div class="error-box">${esc(j.error || "Compare failed")}</div>`;
+          return;
+        }
+        renderCompareResult(cmpPanel, j);
+      });
+    }
 
     async function loadHistory() {
       const q = encodeURIComponent(searchEl.value.trim());
@@ -668,7 +1011,7 @@
         ["Suspicious / Spam", (s.suspicious ?? 0) + (s.spam ?? 0) + (s.inconclusive ?? 0), "v-suspicious"],
         ["Clean / Benign", (s.clean ?? 0) + (s.benign ?? 0), "v-clean"],
         ["Informational", s.informational ?? 0, "v-informational"],
-      ].map(([l, val, cls]) => `<div class="verdict-cell"><div class="label">${l}</div><div class="value ${cls}">${val}</div></div>`).join("");
+      ].map(([l, val, cls]) => `<div class="verdict-cell"><div class="label">${esc(l)}</div><div class="value ${esc(cls)}">${esc(val)}</div></div>`).join("");
       meta.textContent = `Backend: SQLite (${j.db?.path || "valkyrie.db"}) · Showing ${j.count} records`;
 
       if (!(j.items || []).length) {
@@ -679,6 +1022,7 @@
         <div class="table-wrap"><table class="table">
           <thead>
             <tr>
+              <th>Cmp</th>
               <th>File</th>
               <th>Verdict</th>
               <th>Severity</th>
@@ -690,31 +1034,54 @@
               <th class="right">Actions</th>
             </tr>
           </thead>
-          <tbody>${j.items.map(it => `
+          <tbody>${j.items.map(it => {
+            const aidEsc = esc(it.analysis_id);
+            const aidEnc = encodeURIComponent(it.analysis_id);
+            const checked = selectedIds.includes(it.analysis_id) ? "checked" : "";
+            return `
             <tr>
+              <td><input type="checkbox" class="cmp-chk" value="${aidEsc}" ${checked} /></td>
               <td>
-                <a class="file-title-link" title="${esc(it.filename)}" href="/analysis.html?id=${esc(it.analysis_id)}"><strong>${esc(it.filename)}</strong></a>
+                <a class="file-title-link" title="${esc(it.filename)}" href="/analysis.html?id=${aidEnc}"><strong>${esc(it.filename)}</strong></a>
                 <span class="hash-sub">${esc((it.sha256 || "").slice(0, 16))}…</span>
               </td>
               <td class="nowrap"><span class="pill pill-${esc(it.verdict || "unknown")}">${esc((it.verdict || "unknown").toUpperCase())}</span></td>
               <td class="nowrap">${esc((it.severity || "unknown").toUpperCase())}</td>
-              <td class="right nowrap">${it.static_risk_score}/100</td>
-              <td class="right nowrap">${it.ml_probability == null ? "—" : Math.round(it.ml_probability * 100) + "%"}</td>
-              <td class="center nowrap">${it.ioc_total}</td>
-              <td class="center nowrap">${it.mitre_count}</td>
+              <td class="right nowrap">${esc(it.static_risk_score)}/100</td>
+              <td class="right nowrap">${esc(it.ml_probability == null ? "—" : Math.round(it.ml_probability * 100) + "%")}</td>
+              <td class="center nowrap">${esc(it.ioc_total)}</td>
+              <td class="center nowrap">${esc(it.mitre_count)}</td>
               <td class="time-cell">${formatUtc(it.created_at)}</td>
               <td class="right">
                 <div class="row-actions">
-                  <a class="btn outline sm" href="/api/report/${esc(it.analysis_id)}" target="_blank">PDF</a>
-                  <button class="btn danger sm" data-del="${esc(it.analysis_id)}">Del</button>
+                  <a class="btn outline sm" href="/api/report/${aidEnc}" target="_blank">PDF</a>
+                  <button class="btn danger sm" data-del="${aidEsc}">Del</button>
                 </div>
               </td>
-            </tr>`).join("")}
+            </tr>`;
+          }).join("")}
           </tbody>
         </table></div>`;
+      tbl.querySelectorAll(".cmp-chk").forEach(chk => {
+        chk.addEventListener("change", () => {
+          const val = chk.value;
+          if (chk.checked) {
+            if (selectedIds.length >= 2) {
+              chk.checked = false;
+              return;
+            }
+            if (!selectedIds.includes(val)) selectedIds.push(val);
+          } else {
+            selectedIds = selectedIds.filter(x => x !== val);
+          }
+          updateCompareBtn();
+        });
+      });
       tbl.querySelectorAll("[data-del]").forEach(btn => {
         btn.addEventListener("click", async () => {
-          await fetch(`/api/analysis/${btn.dataset.del}`, { method: "DELETE" });
+          await fetch(`/api/analysis/${encodeURIComponent(btn.dataset.del)}`, { method: "DELETE" });
+          selectedIds = selectedIds.filter(x => x !== btn.dataset.del);
+          updateCompareBtn();
           loadHistory();
           loadIocs();
         });
@@ -738,7 +1105,7 @@
             <tr>
               <td class="nowrap"><span class="pill pill-stage">${esc(x.kind)}</span></td>
               <td class="cell-break">${esc(x.value)}</td>
-              <td><a class="file-title-link" title="${esc(x.filename)}" href="/analysis.html?id=${esc(x.analysis_id)}">${esc(x.filename)}</a></td>
+              <td><a class="file-title-link" title="${esc(x.filename)}" href="/analysis.html?id=${encodeURIComponent(x.analysis_id)}">${esc(x.filename)}</a></td>
               <td class="nowrap"><span class="pill pill-${esc(x.verdict || "unknown")}">${esc((x.verdict || "").toUpperCase())}</span></td>
             </tr>`).join("")}
           </tbody>
@@ -757,6 +1124,7 @@
     document.getElementById("ioc-hunt-btn").addEventListener("click", () => loadIocs());
     document.getElementById("ioc-search").addEventListener("keydown", e => { if (e.key === "Enter") loadIocs(); });
 
+    updateCompareBtn();
     loadHistory();
     loadIocs();
   };

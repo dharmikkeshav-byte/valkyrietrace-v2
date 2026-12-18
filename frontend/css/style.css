@@ -270,13 +270,12 @@ input[type=file] { display: none; }
 /* ---------------- Progress ---------------- */
 .loader-wrap { display: none; margin-top: 18px; }
 .loader-wrap.visible { display: block; }
-.progress { width: 100%; height: 6px; background: var(--bg-soft); border-radius: 3px; overflow: hidden; }
+.progress { width: 100%; height: 8px; background: var(--bg-soft); border-radius: 4px; overflow: hidden; }
 .progress > div {
-  width: 32%; height: 100%;
+  width: 8%; height: 100%;
   background: linear-gradient(90deg, var(--cyan), var(--emerald));
-  animation: slide 1.2s ease-in-out infinite;
+  transition: width .28s ease;
 }
-@keyframes slide { 0% { transform: translateX(-110%); } 100% { transform: translateX(360%); } }
 .steps { margin-top: 12px; display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; }
 .steps .step { padding: 4px 10px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-mute); background: var(--bg-elev); }
 .steps .step.done { background: var(--emerald-bg); color: var(--emerald); border-color: rgba(52,211,153,.4); }
@@ -505,6 +504,50 @@ pre.code-box {
 }
 
 @media (max-width: 960px) {
-  .hero, .section-grid, .verdict-grid, .demo-grid, .ioc-grid { grid-template-columns: 1fr; }
+  .hero, .section-grid, .verdict-grid, .demo-grid, .ioc-grid, .guide-grid, .compare-grid, .ti-grid { grid-template-columns: 1fr; }
   .kv { grid-template-columns: 130px minmax(0, 1fr); }
 }
+
+/* ---------------- Section D Additions ---------------- */
+body.mode-beginner .adv-only { display: none !important; }
+body.mode-advanced .beginner-note { display: none !important; }
+.beginner-note { font-size: 12.5px; margin: -6px 0 12px; }
+
+.guide-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; font-size: 13px; color: var(--text-mute); }
+.warn-stack { display: flex; flex-direction: column; gap: 8px; margin: 10px 0 4px; }
+.warn-banner {
+  padding: 9px 13px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  border: 1px solid rgba(251, 191, 36, .45);
+  background: var(--amber-bg);
+  color: #FDE68A;
+}
+.warn-banner.info {
+  border-color: rgba(56, 189, 248, .4);
+  background: rgba(56, 189, 248, .1);
+  color: #BAE6FD;
+}
+
+.mitre-filters { display: flex; gap: 8px; flex-wrap: wrap; }
+.mitre-evidence-box { margin-top: 6px; padding: 6px 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; font-size: 12px; }
+
+.ti-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.ti-card-item { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 9px; padding: 12px 14px; }
+.ti-card-item h3 { margin: 0 0 6px; font-size: 13px; color: #F8FAFC; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+
+.explain-wrap { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 9px; padding: 12px 14px; }
+.explain-row { display: grid; grid-template-columns: 160px minmax(0, 1fr) 74px; gap: 10px; align-items: center; margin: 6px 0; font-size: 12px; }
+.explain-bar-track { height: 10px; background: var(--bg); border-radius: 5px; overflow: hidden; border: 1px solid var(--border); }
+.explain-bar-fill { height: 100%; border-radius: 5px; }
+.explain-bar-fill.pos { background: var(--crimson); }
+.explain-bar-fill.neg { background: var(--emerald); }
+
+.compare-box { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+.compare-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 12px; }
+.pill-confirmed { background: var(--crimson-bg); color: var(--crimson); }
+.pill-suspected { background: var(--amber-bg); color: var(--amber); }
+.pill-inferred, .pill-extracted { background: rgba(56, 189, 248, .15); color: var(--cyan); }
+.pill-ok { background: var(--emerald-bg); color: var(--emerald); }
+.pill-rate_limited, .pill-error { background: var(--crimson-bg); color: var(--crimson); }
+.pill-disabled, .pill-not_configured, .pill-not_found { background: rgba(148, 163, 184, .16); color: var(--text-mute); }

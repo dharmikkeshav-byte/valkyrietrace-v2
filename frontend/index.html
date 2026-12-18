@@ -85,17 +85,31 @@
     </div>
 
     <div class="loader-wrap" id="loader">
-      <div class="progress"><div></div></div>
+      <div class="progress"><div id="progress-fill" style="width:8%;"></div></div>
+      <div class="muted" id="job-status-line" style="margin-top:8px;font-size:12.5px;">Queued for analysis…</div>
       <div class="steps" id="steps">
-        <span class="step now" data-step="hash">Hashing &amp; Entropy</span>
-        <span class="step" data-step="static">Static &amp; PE Parse</span>
-        <span class="step" data-step="ml">Isolation Forest ML</span>
-        <span class="step" data-step="ai">Attack Chain &amp; Rules</span>
-        <span class="step" data-step="report">PDF Dossier</span>
+        <span class="step now" data-step="static_parsing">Static &amp; Format Parse</span>
+        <span class="step" data-step="ioc_extraction">IOC Extraction</span>
+        <span class="step" data-step="ml_scoring">ML Scoring</span>
+        <span class="step" data-step="threat_intel">Threat Intel</span>
+        <span class="step" data-step="ai_investigation">AI Investigation</span>
+        <span class="step" data-step="mitre_mapping">MITRE Mapping</span>
+        <span class="step" data-step="report_generation">PDF Dossier</span>
       </div>
     </div>
 
     <div id="error" class="error-box" style="display:none"></div>
+  </section>
+
+  <section class="card">
+    <details>
+      <summary style="cursor:pointer;font-weight:700;color:#F8FAFC;">First-Time Analyst Guide · How ValkyrieTrace Works</summary>
+      <div class="guide-grid" style="margin-top:12px;">
+        <div><strong>1. Zero-Detonation Parsing:</strong> Files are hashed and parsed strictly statically (PE, ELF, PDF, Office OOXML/OLE, Scripts, Archives) — never executed on the server.</div>
+        <div><strong>2. Honest ML Provenance:</strong> Calibrated malware probabilities are shown only when a supervised model trained on real labeled PE datasets is loaded; otherwise an unsupervised anomaly score is displayed with a prototype notice.</div>
+        <div><strong>3. Evidence-Gated IOCs &amp; MITRE:</strong> Extracted IOCs remain marked <code>extracted</code> unless corroborated by rules or opt-in hash-only Threat Intelligence lookups.</div>
+      </div>
+    </details>
   </section>
 
   <section class="card">

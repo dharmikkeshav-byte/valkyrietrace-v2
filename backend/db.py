@@ -84,6 +84,20 @@ CREATE TABLE IF NOT EXISTS threat_intel_cache (
 );
 
 CREATE INDEX IF NOT EXISTS ix_ti_expires ON threat_intel_cache (expires_at);
+
+CREATE TABLE IF NOT EXISTS analysis_jobs (
+    job_id       TEXT PRIMARY KEY,
+    analysis_id  TEXT NOT NULL,
+    filename     TEXT,
+    status       TEXT NOT NULL,
+    stage        TEXT NOT NULL,
+    progress_pct INTEGER DEFAULT 0,
+    error        TEXT DEFAULT '',
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_jobs_status ON analysis_jobs (status, updated_at DESC);
 """
 
 
@@ -383,3 +397,56 @@ def set_ti_cache(
                 int(expires_at),
             ),
         )
+
+
+def create_job(job_id: str, analysis_id: str, filename: str = "") -> None:
+    now = _utc_iso()
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO analysis_jobs (
+                job_id, analysis_id, filename, status, stage, progress_pct, error, created_at, updated_at
+            ) VALUES (?, ?, ?, 'queued', 'queued', 0, '', ?, ?)
+            """,
+            (job_id, analysis_id, (filename or "")[:256], now, now),
+        )
+
+
+def update_job(
+    job_id: str,
+    *,
+    status: Optional[str] = None,
+    stage: Optional[str] = None,
+    progress_pct: Optional[int] = None,
+    error: Optional[str] = None,
+) -> None:
+    fields: List[str] = ["updated_at = ?"]
+    params: List[Any] = [_utc_iso()]
+    if status is not None:
+        fields.append("status = ?")
+        params.append(status[:32])
+    if stage is not None:
+        fields.append("stage = ?")
+        params.append(stage[:64])
+    if progress_pct is not None:
+        fields.append("progress_pct = ?")
+        params.append(max(0, min(100, int(progress_pct))))
+    if error is not None:
+        fields.append("error = ?")
+        params.append(error[:512])
+    params.append(job_id)
+    with db_session() as conn:
+        conn.execute(f"UPDATE analysis_jobs SET {', '.join(fields)} WHERE job_id = ?", params)
+
+
+def get_job(job_id: str) -> Optional[Dict[str, Any]]:
+    with db_session() as conn:
+        row = conn.execute(
+            """
+            SELECT job_id, analysis_id, filename, status, stage, progress_pct, error, created_at, updated_at
+            FROM analysis_jobs
+            WHERE job_id = ?
+            """,
+            (job_id,),
+        ).fetchone()
+        return dict(row) if row else None

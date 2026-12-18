@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -45,11 +46,23 @@ def _strip_internal_fields(static_data: dict) -> None:
                 child.pop("_static", None)
 
 
-def _run_pipeline(save_path: Path, analysis_id: str, display_name: str | None = None) -> dict:
+def _run_pipeline(
+    save_path: Path,
+    analysis_id: str,
+    display_name: str | None = None,
+    job_id: str | None = None,
+) -> dict:
+    def _stage(name: str, pct: int) -> None:
+        if job_id:
+            db.update_job(job_id, status="running", stage=name, progress_pct=pct)
+
     t0 = time.time()
+    _stage("static_parsing", 15)
     static_data = static_engine.analyze(save_path)
     if display_name:
         static_data["filename"] = display_name
+
+    _stage("ioc_extraction", 32)
     extra_strings = static_data.pop("extra_ioc_strings", []) or []
     ioc_detail = ioc_engine.extract_detailed(
         extract_strings(save_path) + extra_strings,
@@ -59,18 +72,24 @@ def _run_pipeline(save_path: Path, analysis_id: str, display_name: str | None = 
     ioc_records = ioc_detail["records"]
     static_data["ioc_count"] = sum(len(v) for v in iocs.values())
 
+    _stage("ml_scoring", 48)
     ml_data = anomaly_ml.predict(static_data)
     _strip_internal_fields(static_data)
     spam_data = spam_detector.analyze(save_path, static_data, iocs)
+
+    _stage("threat_intel", 62)
     ti_data = threat_intel.enrich(
         static_data.get("hashes") or {},
         iocs=iocs,
         ioc_records=ioc_records,
     )
+
+    _stage("ai_investigation", 76)
     ai_data = llm_investigator.investigate(
         static_data, ml_data, iocs, spam=spam_data, threat_intel=ti_data
     )
 
+    _stage("mitre_mapping", 86)
     mitre_static = mitre_engine.map_static(static_data)
     mitre = mitre_engine.merge(mitre_static, ai_data.get("mitre", []))
 
@@ -79,6 +98,7 @@ def _run_pipeline(save_path: Path, analysis_id: str, display_name: str | None = 
         "sigma": rule_generator.generate_sigma(static_data, iocs, mitre, ai_data),
     }
 
+    _stage("report_generation", 94)
     elapsed = round(time.time() - t0, 3)
     payload = {
         "analysis_id": analysis_id,
@@ -101,7 +121,89 @@ def _run_pipeline(save_path: Path, analysis_id: str, display_name: str | None = 
     )
     pdf_path = pdf_report.generate(payload)
     payload["report_path"] = str(pdf_path)
+    if job_id:
+        db.update_job(job_id, status="completed", stage="completed", progress_pct=100)
     return payload
+
+
+def _start_async_job(save_path: Path, aid: str, display_name: str) -> dict:
+    job_id = uuid.uuid4().hex[:12]
+    db.create_job(job_id, aid, display_name)
+
+    def _worker() -> None:
+        try:
+            _run_pipeline(save_path, aid, display_name, job_id=job_id)
+        except Exception as exc:
+            logger.exception("Async analysis job %s (%s) failed", job_id, aid)
+            db.update_job(
+                job_id,
+                status="failed",
+                stage="failed",
+                error=f"Analysis failed ({type(exc).__name__})",
+            )
+        finally:
+            if not config.KEEP_UPLOADS:
+                save_path.unlink(missing_ok=True)
+
+    t = threading.Thread(target=_worker, daemon=True, name=f"vt-job-{job_id}")
+    t.start()
+    return {
+        "job_id": job_id,
+        "analysis_id": aid,
+        "status": "queued",
+        "stage": "queued",
+        "progress_pct": 0,
+        "poll_url": f"/api/jobs/{job_id}",
+    }
+
+
+def _extract_api_set(dossier: dict) -> set[str]:
+    stat = dossier.get("static") or {}
+    apis = {
+        f"{a.get('api', '')} ({a.get('source', 'legacy')})"
+        for a in (stat.get("imported_apis") or []) + (stat.get("string_apis") or [])
+        if a.get("api")
+    }
+    if not apis:
+        apis = {a.get("api", "") for a in (stat.get("suspicious_apis") or []) if a.get("api")}
+    return apis
+
+
+def _extract_ioc_set(dossier: dict) -> set[str]:
+    out: set[str] = set()
+    for kind, vals in (dossier.get("iocs") or {}).items():
+        for v in (vals or []):
+            out.add(f"{kind}:{v}")
+    return out
+
+
+def _sample_summary(dossier: dict) -> dict:
+    stat = dossier.get("static") or {}
+    ai = dossier.get("ai") or {}
+    ml = dossier.get("ml") or {}
+    ti = dossier.get("threat_intel") or {}
+    hashes = stat.get("hashes") or {}
+    return {
+        "analysis_id": dossier.get("analysis_id"),
+        "filename": stat.get("filename"),
+        "filetype": stat.get("filetype"),
+        "size_bytes": int(stat.get("size_bytes") or 0),
+        "sha256": hashes.get("sha256"),
+        "entropy": stat.get("entropy"),
+        "static_risk_score": int(stat.get("static_risk_score") or 0),
+        "verdict": ai.get("verdict") or "unknown",
+        "severity": ai.get("severity") or "unknown",
+        "confidence": float(ai.get("confidence") or 0.0),
+        "malware_family": ai.get("malware_family") or "",
+        "ml_algorithm": ml.get("model_algorithm"),
+        "ml_score_type": ml.get("score_type") or "legacy",
+        "ml_probability": ml.get("calibrated_probability") if ml.get("calibrated_probability") is not None else ml.get("malicious_probability"),
+        "ml_anomaly_score": ml.get("anomaly_score"),
+        "ml_is_prototype": bool(ml.get("is_prototype", False)),
+        "threat_intel_status": ti.get("status") or "unavailable",
+        "threat_intel_known_malicious": bool(ti.get("is_known_malicious", False)),
+        "threat_intel_family": ti.get("malware_family") or "",
+    }
 
 
 def create_app() -> Flask:
@@ -161,6 +263,8 @@ def create_app() -> Flask:
         aid = uuid.uuid4().hex[:12]
         save_path = Path(config.UPLOAD_DIR) / f"{aid}_{demo['filename']}"
         save_path.write_bytes(demo["content"])
+        if request.args.get("async") in ("1", "true", "yes"):
+            return jsonify(_start_async_job(save_path, aid, demo["filename"])), 202
         try:
             return jsonify(_run_pipeline(save_path, aid, demo["filename"]))
         except Exception as exc:
@@ -182,6 +286,8 @@ def create_app() -> Flask:
         safe_name = secure_filename(f.filename) or f"sample_{aid}"
         save_path = Path(config.UPLOAD_DIR) / f"{aid}_{safe_name}"
         f.save(save_path)
+        if request.args.get("async") in ("1", "true", "yes"):
+            return jsonify(_start_async_job(save_path, aid, safe_name)), 202
         try:
             return jsonify(_run_pipeline(save_path, aid, safe_name))
         except Exception as exc:
@@ -190,6 +296,80 @@ def create_app() -> Flask:
         finally:
             if not config.KEEP_UPLOADS:
                 save_path.unlink(missing_ok=True)
+
+    @app.get("/api/jobs/<job_id>")
+    def get_job_status(job_id: str):
+        if not _valid_aid(job_id):
+            return jsonify({"error": "Invalid job ID"}), 400
+        job = db.get_job(job_id)
+        if not job:
+            return jsonify({"error": "Job not found"}), 404
+        out = dict(job)
+        if job["status"] == "completed":
+            out["result_url"] = f"/api/analysis/{job['analysis_id']}"
+            if request.args.get("include_result") in ("1", "true"):
+                out["result"] = db.get_analysis(job["analysis_id"])
+        return jsonify(out)
+
+    @app.get("/api/compare")
+    def compare_analyses():
+        aid_a = (request.args.get("a") or "").strip()
+        aid_b = (request.args.get("b") or "").strip()
+        if not _valid_aid(aid_a) or not _valid_aid(aid_b):
+            return jsonify({"error": "Both 'a' and 'b' must be valid analysis IDs"}), 400
+        doc_a = db.get_analysis(aid_a)
+        doc_b = db.get_analysis(aid_b)
+        if not doc_a or not doc_b:
+            return jsonify({"error": "One or both analyses not found"}), 404
+
+        sum_a = _sample_summary(doc_a)
+        sum_b = _sample_summary(doc_b)
+        apis_a = _extract_api_set(doc_a)
+        apis_b = _extract_api_set(doc_b)
+        iocs_a = _extract_ioc_set(doc_a)
+        iocs_b = _extract_ioc_set(doc_b)
+        mitre_a = {m.get("id", ""): m for m in (doc_a.get("mitre") or []) if m.get("id")}
+        mitre_b = {m.get("id", ""): m for m in (doc_b.get("mitre") or []) if m.get("id")}
+
+        ent_a = sum_a["entropy"]
+        ent_b = sum_b["entropy"]
+        ent_delta = round(float(ent_b) - float(ent_a), 4) if (ent_a is not None and ent_b is not None) else None
+
+        return jsonify({
+            "identical_analysis": aid_a == aid_b,
+            "same_sha256": bool(sum_a["sha256"] and sum_a["sha256"] == sum_b["sha256"]),
+            "sample_a": sum_a,
+            "sample_b": sum_b,
+            "score_deltas": {
+                "static_risk_delta": sum_b["static_risk_score"] - sum_a["static_risk_score"],
+                "size_delta_bytes": sum_b["size_bytes"] - sum_a["size_bytes"],
+                "entropy_delta": ent_delta,
+                "verdict_changed": sum_a["verdict"] != sum_b["verdict"],
+            },
+            "apis": {
+                "shared": sorted(apis_a & apis_b),
+                "only_a": sorted(apis_a - apis_b),
+                "only_b": sorted(apis_b - apis_a),
+            },
+            "iocs": {
+                "shared": sorted(iocs_a & iocs_b),
+                "only_a": sorted(iocs_a - iocs_b),
+                "only_b": sorted(iocs_b - iocs_a),
+            },
+            "mitre": {
+                "shared": sorted(set(mitre_a) & set(mitre_b)),
+                "only_a": sorted(set(mitre_a) - set(mitre_b)),
+                "only_b": sorted(set(mitre_b) - set(mitre_a)),
+            },
+            "threat_intel_delta": {
+                "status_a": sum_a["threat_intel_status"],
+                "status_b": sum_b["threat_intel_status"],
+                "known_malicious_a": sum_a["threat_intel_known_malicious"],
+                "known_malicious_b": sum_b["threat_intel_known_malicious"],
+                "family_a": sum_a["threat_intel_family"],
+                "family_b": sum_b["threat_intel_family"],
+            },
+        })
 
     @app.get("/api/analysis/<aid>")
     def get_analysis(aid: str):
