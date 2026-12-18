@@ -82,6 +82,8 @@ def detect_file_info(path: Path) -> Tuple[str, str]:
             head = fh.read(64)
         for sig, label, mime in MAGIC_SIGNATURES:
             if head.startswith(sig):
+                if sig == b"BM" and not (len(head) >= 14 and head[6:10] == b"\x00\x00\x00\x00"):
+                    continue
                 if mime == "application/zip" and ext in OOXML_EXTENSIONS:
                     return OOXML_EXTENSIONS[ext]
                 return label, mime
@@ -143,11 +145,13 @@ def extract_strings(path: Path, min_len: int = 6, max_strings: int = 2000) -> Li
     except Exception:
         return out
 
-    def _push(val: str) -> bool:
-        if val not in seen:
+    ascii_limit = max(1, int(max_strings * 0.75))
+
+    def _push(val: str, limit: int) -> bool:
+        if val and val not in seen:
             seen.add(val)
             out.append(val)
-        return len(out) >= max_strings
+        return len(out) >= limit
 
     cur = bytearray()
     for b in blob:
@@ -155,11 +159,12 @@ def extract_strings(path: Path, min_len: int = 6, max_strings: int = 2000) -> Li
             cur.append(b)
         else:
             if len(cur) >= min_len:
-                if _push(cur.decode("ascii", errors="replace").strip()):
-                    return out
+                if _push(cur.decode("ascii", errors="replace").strip(), ascii_limit):
+                    break
             cur.clear()
-    if len(cur) >= min_len and _push(cur.decode("ascii", errors="replace").strip()):
-        return out
+    else:
+        if len(cur) >= min_len:
+            _push(cur.decode("ascii", errors="replace").strip(), ascii_limit)
 
     try:
         text = blob.decode("utf-16-le", errors="ignore")
@@ -169,11 +174,11 @@ def extract_strings(path: Path, min_len: int = 6, max_strings: int = 2000) -> Li
                 token.append(ch)
             else:
                 if len(token) >= min_len:
-                    if _push("".join(token).strip()):
+                    if _push("".join(token).strip(), max_strings):
                         return out
                 token.clear()
         if len(token) >= min_len:
-            _push("".join(token).strip())
+            _push("".join(token).strip(), max_strings)
     except Exception:
         pass
 

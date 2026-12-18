@@ -163,7 +163,12 @@ def _analyze_pdf(path: Path, raw_entropy: float) -> Dict[str, Any]:
         # Text/objects strictly outside `stream ... endstream`
         structural_only_parts.append(data[last_end:m.start(1)])
         stream_bytes = m.group(1)
-        dict_window = data[max(0, m.start() - 512):m.start()]
+        win_start = max(0, m.start() - 1024)
+        obj_pos = data.rfind(b"obj", win_start, m.start())
+        dict_start = obj_pos if obj_pos != -1 else data.rfind(b"<<", win_start, m.start())
+        if dict_start == -1:
+            dict_start = max(0, m.start() - 512)
+        dict_window = data[dict_start:m.start()]
 
         is_std_compressed = any(flt in dict_window for flt in COMPRESSED_FILTERS)
         is_objstm = b"/ObjStm" in dict_window

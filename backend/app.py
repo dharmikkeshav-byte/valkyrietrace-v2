@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 import time
-import traceback
 import uuid
 from pathlib import Path
 
@@ -27,6 +28,22 @@ from reports import pdf_report
 from utils.file_utils import extract_strings
 
 
+logger = logging.getLogger("valkyrie.api")
+_VALID_AID_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+
+
+def _valid_aid(aid: str) -> bool:
+    return bool(_VALID_AID_RE.match(aid or ""))
+
+
+def _strip_internal_fields(static_data: dict) -> None:
+    arch = static_data.get("archive")
+    if isinstance(arch, dict):
+        for child in arch.get("children") or []:
+            if isinstance(child, dict):
+                child.pop("_static", None)
+
+
 def _run_pipeline(save_path: Path, analysis_id: str, display_name: str | None = None) -> dict:
     t0 = time.time()
     static_data = static_engine.analyze(save_path)
@@ -37,6 +54,7 @@ def _run_pipeline(save_path: Path, analysis_id: str, display_name: str | None = 
     static_data["ioc_count"] = sum(len(v) for v in iocs.values())
 
     ml_data = anomaly_ml.predict(static_data)
+    _strip_internal_fields(static_data)
     spam_data = spam_detector.analyze(save_path, static_data, iocs)
     ai_data = llm_investigator.investigate(static_data, ml_data, iocs, spam=spam_data)
 
@@ -131,8 +149,11 @@ def create_app() -> Flask:
         try:
             return jsonify(_run_pipeline(save_path, aid, demo["filename"]))
         except Exception as exc:
-            traceback.print_exc()
-            return jsonify({"error": str(exc), "analysis_id": aid}), 500
+            logger.exception("Demo analysis failed for %s", aid)
+            return jsonify({"error": f"Analysis failed ({type(exc).__name__})", "analysis_id": aid}), 500
+        finally:
+            if not config.KEEP_UPLOADS:
+                save_path.unlink(missing_ok=True)
 
     @app.post("/api/analyze")
     def analyze():
@@ -149,11 +170,16 @@ def create_app() -> Flask:
         try:
             return jsonify(_run_pipeline(save_path, aid, safe_name))
         except Exception as exc:
-            traceback.print_exc()
-            return jsonify({"error": str(exc), "analysis_id": aid}), 500
+            logger.exception("File analysis failed for %s", aid)
+            return jsonify({"error": f"Analysis failed ({type(exc).__name__})", "analysis_id": aid}), 500
+        finally:
+            if not config.KEEP_UPLOADS:
+                save_path.unlink(missing_ok=True)
 
     @app.get("/api/analysis/<aid>")
     def get_analysis(aid: str):
+        if not _valid_aid(aid):
+            return jsonify({"error": "Invalid analysis ID"}), 400
         data = db.get_analysis(aid)
         if data:
             return jsonify(data)
@@ -164,11 +190,19 @@ def create_app() -> Flask:
 
     @app.delete("/api/analysis/<aid>")
     def remove_analysis(aid: str):
+        if not _valid_aid(aid):
+            return jsonify({"error": "Invalid analysis ID"}), 400
         ok = db.delete_analysis(aid)
+        (Path(config.ANALYSIS_CACHE) / f"{aid}.json").unlink(missing_ok=True)
+        (Path(config.REPORT_DIR) / f"{aid}.pdf").unlink(missing_ok=True)
+        for up in Path(config.UPLOAD_DIR).glob(f"{aid}_*"):
+            up.unlink(missing_ok=True)
         return jsonify({"deleted": ok})
 
     @app.get("/api/report/<aid>")
     def get_report(aid: str):
+        if not _valid_aid(aid):
+            return jsonify({"error": "Invalid analysis ID"}), 400
         p = Path(config.REPORT_DIR) / f"{aid}.pdf"
         if not p.exists():
             return jsonify({"error": "PDF report not found"}), 404
@@ -183,7 +217,10 @@ def create_app() -> Flask:
     def history():
         verdict = (request.args.get("verdict") or "").strip() or None
         query = (request.args.get("q") or "").strip() or None
-        limit = min(int(request.args.get("limit", "50")), 500)
+        try:
+            limit = max(1, min(int(request.args.get("limit", "50")), 500))
+        except ValueError:
+            return jsonify({"error": "Invalid 'limit' parameter"}), 400
         items = db.list_history(limit=limit, verdict=verdict, query=query)
         return jsonify({
             "items": items,
@@ -200,12 +237,16 @@ def create_app() -> Flask:
 
     @app.get("/api/chat/<aid>")
     def get_chat(aid: str):
+        if not _valid_aid(aid):
+            return jsonify({"error": "Invalid analysis ID"}), 400
         if not db.get_analysis(aid):
             return jsonify({"error": "Analysis not found"}), 404
         return jsonify({"analysis_id": aid, "messages": db.list_chat(aid)})
 
     @app.post("/api/chat/<aid>")
     def post_chat(aid: str):
+        if not _valid_aid(aid):
+            return jsonify({"error": "Invalid analysis ID"}), 400
         dossier = db.get_analysis(aid)
         if not dossier:
             return jsonify({"error": "Analysis not found"}), 404
@@ -230,6 +271,8 @@ def create_app() -> Flask:
 
     @app.delete("/api/chat/<aid>")
     def clear_chat(aid: str):
+        if not _valid_aid(aid):
+            return jsonify({"error": "Invalid analysis ID"}), 400
         return jsonify({"ok": True, "deleted": db.clear_chat(aid)})
 
     @app.errorhandler(413)

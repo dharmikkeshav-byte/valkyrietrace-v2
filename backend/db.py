@@ -127,13 +127,31 @@ def save_payload(payload: Dict[str, Any]) -> None:
     with db_session() as conn:
         conn.execute(
             """
-            INSERT OR REPLACE INTO analyses (
+            INSERT INTO analyses (
                 analysis_id, filename, filetype, size_bytes,
                 md5, sha1, sha256, verdict, severity, confidence,
                 static_risk_score, ml_probability, malware_family,
                 ai_provider, elapsed_seconds, ioc_total, mitre_count,
                 created_at, payload_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(analysis_id) DO UPDATE SET
+                filename = excluded.filename,
+                filetype = excluded.filetype,
+                size_bytes = excluded.size_bytes,
+                md5 = excluded.md5,
+                sha1 = excluded.sha1,
+                sha256 = excluded.sha256,
+                verdict = excluded.verdict,
+                severity = excluded.severity,
+                confidence = excluded.confidence,
+                static_risk_score = excluded.static_risk_score,
+                ml_probability = excluded.ml_probability,
+                malware_family = excluded.malware_family,
+                ai_provider = excluded.ai_provider,
+                elapsed_seconds = excluded.elapsed_seconds,
+                ioc_total = excluded.ioc_total,
+                mitre_count = excluded.mitre_count,
+                payload_json = excluded.payload_json
             """,
             (
                 aid,

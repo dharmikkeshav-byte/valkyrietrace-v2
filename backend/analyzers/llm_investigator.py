@@ -119,7 +119,9 @@ def _evaluate_verdict(static: Dict[str, Any], ml: Dict[str, Any], iocs: Dict[str
     scripts = static.get("script_indicators") or []
     net_iocs = _network_observables(iocs)
     score = int(static.get("static_risk_score", 0))
-    ml_p = float((ml or {}).get("malicious_probability") or 0.0)
+    ml_p = float((ml or {}).get("calibrated_probability") or (ml or {}).get("malicious_probability") or 0.0)
+    ml_anom = float((ml or {}).get("anomaly_score") or 0.0)
+    ml_is_anom = bool((ml or {}).get("is_anomaly"))
     is_doc = bool(static.get("is_document"))
 
     if is_doc:
@@ -143,8 +145,8 @@ def _evaluate_verdict(static: Dict[str, Any], ml: Dict[str, Any], iocs: Dict[str
             sev = "high" if score >= 55 else "medium"
             return "suspicious", sev, 0.78
 
-        # Tier 1: External /URI links present OR (high ML anomaly >= 0.70), with 0 execution primitives
-        if has_uri or ml_p >= 0.70 or score >= 16:
+        # Tier 1: External /URI links present OR (high structural/ML score >= 0.70), with 0 execution primitives
+        if has_uri or max(ml_p, ml_anom) >= 0.70 or score >= 16:
             return "suspicious", "low", 0.66
 
         # Tier 0: 0 active scripts, 0 external URIs, 0 embedded files, normal structure
@@ -163,17 +165,17 @@ def _evaluate_verdict(static: Dict[str, Any], ml: Dict[str, Any], iocs: Dict[str
         if arch.get("has_unscanned_entries") or arch.get("has_encrypted_entries"):
             # Do NOT return CLEAN when any entry could not be extracted/scanned
             return "inconclusive", "medium", 0.35
-        if max_scanned >= 28 or (ml_p >= 0.65 and (apis or scripts or net_iocs or static.get("packer_hints"))) or len(scripts) >= 1 or len(net_iocs) >= 2 or arch.get("zip_bomb_warnings"):
+        if max_scanned >= 28 or (max(ml_p, ml_anom) >= 0.65 and (apis or scripts or net_iocs or static.get("packer_hints"))) or len(scripts) >= 1 or len(net_iocs) >= 2 or arch.get("zip_bomb_warnings"):
             sev = "high" if max_scanned >= 55 else "medium"
             return "suspicious", sev, 0.72
-        if ml_p >= 0.75:
+        if max(ml_p, ml_anom) >= 0.75:
             return "informational", "low", 0.70
         return "clean", "none", 0.88
 
     # Binary / script path
     if score >= 55 or ml_p >= 0.80 or len(scripts) >= 3:
         return "malicious", "high", 0.80
-    if score >= 28 or ml_p >= 0.58 or len(scripts) >= 1 or len(net_iocs) >= 2:
+    if score >= 28 or ml_p >= 0.58 or ml_is_anom or len(scripts) >= 1 or len(net_iocs) >= 2:
         return "suspicious", "medium", 0.66
     return "benign", "low", 0.76
 
@@ -384,8 +386,16 @@ def _heuristic_fallback(static: Dict[str, Any], ml: Dict[str, Any], iocs: Dict[s
     else:
         entropy_note = f"entropy {outer_ent_str}"
 
-    ml_raw_p = (ml or {}).get("malicious_probability")
-    ml_str = "N/A (unscanned)" if ml_raw_p is None else f"{float(ml_raw_p):.0%}"
+    ml_raw_p = (ml or {}).get("calibrated_probability")
+    if ml_raw_p is None:
+        ml_raw_p = (ml or {}).get("malicious_probability")
+    ml_anom = (ml or {}).get("anomaly_score")
+    if ml_raw_p is not None:
+        ml_str = f"calibrated malware probability {float(ml_raw_p):.0%}"
+    elif ml_anom is not None:
+        ml_str = f"unsupervised/heuristic anomaly score {ml_anom}"
+    else:
+        ml_str = "N/A (unscanned)"
 
     unscanned_note = ""
     unscanned_list = arch_info.get("unscanned_entries") or []
@@ -398,7 +408,7 @@ def _heuristic_fallback(static: Dict[str, Any], ml: Dict[str, Any], iocs: Dict[s
 
     summary = (
         f"Static & anomaly triage for {fname} ({static.get('filetype')}) yielded a "
-        f"static risk score of {score}/100, {entropy_note}, and ML anomaly score of {ml_str}. "
+        f"static risk score of {score}/100, {entropy_note}, and ML {ml_str}. "
         f"Detected {len(apis)} suspicious APIs, {len(scripts)} script/active indicators, and "
         f"{len(net_iocs)} network observables. Verdict: {verdict.upper()}.{unscanned_note}"
     )

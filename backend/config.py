@@ -14,11 +14,13 @@ UPLOAD_DIR     = BASE_DIR / "uploads"
 REPORT_DIR     = BASE_DIR / "reports_out"
 ML_MODELS_DIR  = BASE_DIR / "ml_models"
 MODEL_PATH     = ML_MODELS_DIR / "valkyrie_iforest.json"
+SUPERVISED_MODEL_PATH = ML_MODELS_DIR / "supervised_model.pkl"
+EVAL_REPORT_PATH = ML_MODELS_DIR / "evaluation_report.json"
 ANALYSIS_CACHE = BASE_DIR / "analyses"
-DB_PATH        = Path(os.getenv("DB_PATH", str(BASE_DIR / "valkyrietruce.db")))
-if DB_PATH.name == "valkyrietruce.db":
-    DB_PATH = BASE_DIR / "valkyrietruce.db"
-DB_PATH = Path(os.getenv("VALKYRIE_DB_PATH", str(BASE_DIR / "valkyrie.db")))
+_db_env = os.getenv("VALKYRIE_DB_PATH") or os.getenv("DB_PATH")
+DB_PATH        = Path(_db_env) if _db_env else (BASE_DIR / "valkyrie.db")
+DATABASE_URL   = os.getenv("DATABASE_URL", "").strip()
+KEEP_UPLOADS   = bool(int(os.getenv("KEEP_UPLOADS", "0")))
 FRONTEND_DIR   = BASE_DIR.parent / "frontend"
 
 for p in (UPLOAD_DIR, REPORT_DIR, ML_MODELS_DIR, ANALYSIS_CACHE):

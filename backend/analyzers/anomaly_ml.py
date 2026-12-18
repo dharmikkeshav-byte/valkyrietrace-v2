@@ -1,19 +1,25 @@
-"""Pure Python + NumPy Isolation Forest anomaly detector for ValkyrieTrace.
+"""ML malware & anomaly inference engine with strict calibration vs. anomaly separation.
 
-Runs without scikit-learn Cython extensions so it works cleanly under strict
-Windows Application Control policies while still implementing genuine
-Isolation Forest path-length anomaly scoring.
+Supports:
+  1) Calibrated supervised PE classifiers (Random Forest, LightGBM, XGBoost,
+     Gradient Boosting, Logistic Regression) trained via dataset_pipeline + train_model.
+  2) Pure-NumPy Isolation Forest unsupervised anomaly detector fallback (prototype when
+     trained on synthetic baseline; explicitly never reported as calibrated probability).
+  3) Format-aware structural/script heuristic anomaly scorers for documents, scripts,
+     and recursively unpacked archives.
 """
 from __future__ import annotations
 
 import json
 import math
+import pickle
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 
 import config
+from ml_models.dataset_pipeline import PE_FEATURE_NAMES, featurize_pe_static
 
 FEATURE_NAMES: List[str] = [
     "size_kb",
@@ -32,11 +38,23 @@ FEATURE_NAMES: List[str] = [
     "script_indicator_count",
 ]
 
-NETWORK_APIS = {"InternetOpenA", "InternetReadFile", "HttpSendRequestA", "WinHttpOpen", "URLDownloadToFileA", "WSAStartup"}
-INJECT_APIS  = {"VirtualAllocEx", "WriteProcessMemory", "CreateRemoteThread", "NtCreateThreadEx", "QueueUserAPC"}
-CRYPTO_APIS  = {"CryptEncrypt", "BCryptEncrypt", "CryptGenRandom"}
+NETWORK_APIS = {
+    "InternetOpenA", "InternetOpenW", "InternetReadFile",
+    "HttpSendRequestA", "HttpSendRequestW", "WinHttpOpen",
+    "URLDownloadToFileA", "URLDownloadToFileW", "WSAStartup",
+}
+INJECT_APIS = {
+    "VirtualAllocEx", "WriteProcessMemory", "CreateRemoteThread",
+    "NtCreateThreadEx", "QueueUserAPC", "NtUnmapViewOfSection",
+}
+CRYPTO_APIS = {"CryptEncrypt", "BCryptEncrypt", "CryptGenRandom"}
 
 _MODEL_CACHE: Dict[str, Any] = {}
+
+
+def clear_model_cache() -> None:
+    """Reset cached model bundles (useful after retraining or in tests)."""
+    _MODEL_CACHE.clear()
 
 
 def c_factor(n: int) -> float:
@@ -148,11 +166,13 @@ class PureIsolationForest:
 
 
 def featurize(static: Dict[str, Any]) -> List[float]:
+    """Legacy 14-feature vector for backward-compatible PureIsolationForest inference."""
     pe = static.get("pe") or {}
     sections = pe.get("sections", [])
-    apis = {a["api"] for a in static.get("suspicious_apis", [])}
+    apis = {a["api"] for a in static.get("suspicious_apis", []) if a.get("source", "pe_import") == "pe_import"}
+    if not apis:
+        apis = {a["api"] for a in static.get("suspicious_apis", [])}
     scripts = static.get("script_indicators", [])
-    # static["entropy"] is already structural_entropy for documents, or max_child_entropy (may be None) for unscanned archives
     raw_ent = static.get("entropy")
     eff_entropy = float(raw_ent) if raw_ent is not None else 0.0
     return [
@@ -173,15 +193,122 @@ def featurize(static: Dict[str, Any]) -> List[float]:
     ]
 
 
+def _explain_supervised(bundle: Dict[str, Any], x_imp: np.ndarray, feature_names: List[str]) -> List[Dict[str, Any]]:
+    """Compute local per-sample SHAP or baseline-perturbation feature contributions."""
+    raw_est = bundle.get("raw_estimator")
+    bg = bundle.get("shap_background")
+    contribs: Optional[np.ndarray] = None
+
+    try:
+        import shap
+        if hasattr(raw_est, "named_steps"):
+            scaler = raw_est.named_steps.get("scaler")
+            clf = raw_est.named_steps.get("clf")
+            if scaler is not None and clf is not None and bg is not None:
+                x_s = scaler.transform(x_imp)
+                bg_s = scaler.transform(bg)
+                expl = shap.LinearExplainer(clf, bg_s)
+                sv = expl.shap_values(x_s)
+                contribs = np.asarray(sv, dtype=float).ravel()
+        else:
+            expl = shap.TreeExplainer(raw_est)
+            sv = expl.shap_values(x_imp)
+            if isinstance(sv, list):
+                sv = sv[1] if len(sv) > 1 else sv[0]
+            arr = np.asarray(sv, dtype=float)
+            if arr.ndim == 3:
+                arr = arr[0, :, 1] if arr.shape[2] > 1 else arr[0, :, 0]
+            contribs = arr.ravel()
+    except Exception:
+        contribs = None
+
+    if contribs is None or len(contribs) != len(feature_names):
+        # Deterministic single-feature perturbation around training background median
+        cal_est = bundle["calibrated_estimator"]
+        base_p = float(cal_est.predict_proba(x_imp)[0, 1])
+        med = np.median(bg, axis=0) if (bg is not None and len(bg)) else np.zeros(len(feature_names))
+        vals: List[float] = []
+        for idx in range(len(feature_names)):
+            x_pert = x_imp.copy()
+            x_pert[0, idx] = med[idx]
+            p_wo = float(cal_est.predict_proba(x_pert)[0, 1])
+            vals.append(base_p - p_wo)
+        contribs = np.asarray(vals, dtype=float)
+
+    items = []
+    for name, val, contrib in zip(feature_names, x_imp[0], contribs):
+        items.append({
+            "feature": name,
+            "value": round(float(val), 4),
+            "contribution": round(float(contrib), 5),
+            "direction": "malicious" if contrib > 0 else "benign",
+        })
+    items.sort(key=lambda d: abs(d["contribution"]), reverse=True)
+    return items[:10]
+
+
+def _explain_iforest(model: PureIsolationForest, feats: List[float], feature_names: List[str]) -> List[Dict[str, Any]]:
+    """Explain Isolation Forest anomaly score via standardized distance from baseline mean."""
+    explanations = []
+    for name, val, mu, sd in zip(feature_names, feats, model.mean, model.std):
+        z = (float(val) - float(mu)) / max(1e-6, float(sd))
+        explanations.append({
+            "feature": name,
+            "value": round(float(val), 4),
+            "baseline_mean": round(float(mu), 4),
+            "z_score": round(z, 3),
+            "contribution": round(abs(z), 3),
+            "direction": "anomalous_deviation" if abs(z) >= 1.5 else "near_baseline",
+        })
+    explanations.sort(key=lambda d: abs(d["z_score"]), reverse=True)
+    return explanations[:8]
+
+
+def _load_supervised_bundle() -> Optional[Dict[str, Any]]:
+    if "supervised" in _MODEL_CACHE:
+        return _MODEL_CACHE["supervised"]
+    p = Path(getattr(config, "SUPERVISED_MODEL_PATH", Path(config.ML_MODELS_DIR) / "supervised_model.pkl"))
+    if not p.exists():
+        return None
+    try:
+        with open(p, "rb") as fh:
+            bundle = pickle.load(fh)
+        _MODEL_CACHE["supervised"] = bundle
+        return bundle
+    except Exception:
+        return None
+
+
+def _load_iforest_bundle() -> Optional[Dict[str, Any]]:
+    if "iforest" in _MODEL_CACHE:
+        return _MODEL_CACHE["iforest"]
+    p = Path(config.MODEL_PATH)
+    if not p.exists():
+        return None
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        bundle = {
+            "model": PureIsolationForest.from_dict(raw),
+            "metrics": raw.get("metrics", {}),
+            "version": raw.get("version", "1.0"),
+            "algorithm": raw.get("algorithm", "PureIsolationForest"),
+            "is_prototype": bool(raw.get("is_prototype", (raw.get("metrics") or {}).get("is_prototype", True))),
+            "dataset_source": raw.get("dataset_source", (raw.get("metrics") or {}).get("dataset_source", "synthetic_prototype")),
+        }
+        _MODEL_CACHE["iforest"] = bundle
+        return bundle
+    except Exception:
+        return None
+
+
 def _predict_document(static: Dict[str, Any], feats: List[float]) -> Dict[str, Any]:
-    """Document-aware anomaly scorer (avoids penalizing PDFs/Office docs for missing PE IAT/sections)."""
+    """Document-aware structural anomaly scorer (explicitly NOT a calibrated ML probability)."""
     pdf = static.get("pdf") or {}
     ooxml = static.get("ooxml") or {}
     eff_entropy = float(static.get("entropy", 0.0))
     scripts = static.get("script_indicators", [])
     anomalies = pdf.get("structural_anomalies", []) or ooxml.get("structural_anomalies", [])
 
-    # Structural anomaly score driven by active primitives, malformed structure, and uncompressed entropy
     raw = 0.08
     if eff_entropy >= 7.2:
         raw += 0.28
@@ -196,88 +323,94 @@ def _predict_document(static: Dict[str, Any], feats: List[float]) -> Dict[str, A
     if ooxml.get("has_vba_macros"):
         raw += 0.35
 
-    prob = round(min(0.99, max(0.02, raw)), 4)
+    score = round(min(0.99, max(0.02, raw)), 4)
     thresh = 0.55
-    is_anomaly = prob >= thresh
-    label = "malicious" if prob >= 0.72 else ("suspicious" if is_anomaly else "benign")
+    is_anomaly = score >= thresh
+    label = "suspicious_structure" if is_anomaly else "baseline_structure"
 
     return {
         "available": True,
-        "malicious_probability": prob,
-        "anomaly_score": prob,
+        "score_type": "structural_heuristic_score",
+        "probability_calibrated": False,
+        "is_prototype": False,
+        "calibrated_probability": None,
+        "malicious_probability": None,
+        "anomaly_score": score,
         "threshold": thresh,
         "is_anomaly": bool(is_anomaly),
         "label": label,
         "features": dict(zip(FEATURE_NAMES, feats)),
         "model_algorithm": "DocumentStructuralAnomaly",
-        "model_version": "1.1",
-        "metrics": {"test_auc": "n/a (structural)"},
+        "model_version": "1.2",
+        "metrics": {"evaluation_note": "Rule-based structural anomaly score (non-PE)"},
+        "note": "Structural heuristic score for documents; not a calibrated malware probability.",
     }
 
 
-def _load_bundle() -> Dict[str, Any] | None:
-    if "bundle" in _MODEL_CACHE:
-        return _MODEL_CACHE["bundle"]
-    p = Path(config.MODEL_PATH)
-    if not p.exists():
-        return None
-    try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-        bundle = {
-            "model": PureIsolationForest.from_dict(raw),
-            "metrics": raw.get("metrics", {}),
-            "version": raw.get("version", "1.0"),
-            "algorithm": raw.get("algorithm", "PureIsolationForest"),
-        }
-        _MODEL_CACHE["bundle"] = bundle
-        return bundle
-    except Exception:
-        return None
-
-
 def _predict_archive(static: Dict[str, Any], feats: List[float]) -> Dict[str, Any]:
-    """Evaluate unpacked inner children instead of outer ZIP/GZIP compressed bytes."""
+    """Evaluate unpacked inner children without mutating static_data."""
     archive = static.get("archive") or {}
     children = archive.get("children") or []
 
-    child_probs: List[float] = []
+    child_scores: List[float] = []
+    child_calibrated_probs: List[float] = []
     worst_algo = "ArchiveChildPropagation"
+    any_calibrated = False
 
     for child in children:
-        c_static = child.pop("_static", None)
+        c_static = child.get("_static")
         if c_static is not None and child.get("extraction_status", "ok") == "ok":
             c_ml = predict(c_static)
-            p = c_ml.get("malicious_probability")
-            child["ml_probability"] = p
+            cal_p = c_ml.get("calibrated_probability")
+            anom_s = c_ml.get("anomaly_score")
+            child["ml_probability"] = cal_p
+            child["ml_anomaly_score"] = anom_s
             child["ml_label"] = c_ml.get("label")
-            if p is not None:
-                child_probs.append(float(p))
+            if cal_p is not None:
+                any_calibrated = True
+                child_calibrated_probs.append(float(cal_p))
+            if anom_s is not None:
+                child_scores.append(float(anom_s))
                 worst_algo = f"ArchiveChildPropagation ({c_ml.get('model_algorithm', 'IF')})"
         else:
             child["ml_probability"] = None
+            child["ml_anomaly_score"] = None
             child["ml_label"] = "unscanned"
 
-    if child_probs:
-        max_p = max(child_probs)
+    if child_calibrated_probs or child_scores:
+        max_cal = max(child_calibrated_probs) if child_calibrated_probs else None
+        max_anom = max(child_scores) if child_scores else max_cal
         thresh = 0.58
-        is_anom = max_p >= thresh
-        label = "malicious" if max_p >= 0.72 else ("suspicious" if is_anom else "benign")
+        primary_val = max_cal if max_cal is not None else max_anom
+        is_anom = bool(primary_val is not None and primary_val >= thresh)
+        label = (
+            ("malicious" if max_cal >= 0.72 else ("suspicious" if is_anom else "benign"))
+            if max_cal is not None
+            else ("anomalous" if is_anom else "baseline")
+        )
         return {
             "available": True,
-            "malicious_probability": round(max_p, 4),
-            "anomaly_score": round(max_p, 4),
+            "score_type": "calibrated_malware_probability" if any_calibrated else "propagated_anomaly_score",
+            "probability_calibrated": any_calibrated,
+            "is_prototype": not any_calibrated,
+            "calibrated_probability": round(max_cal, 4) if max_cal is not None else None,
+            "malicious_probability": round(max_cal, 4) if max_cal is not None else None,
+            "anomaly_score": round(float(max_anom), 4) if max_anom is not None else None,
             "threshold": thresh,
-            "is_anomaly": bool(is_anom),
+            "is_anomaly": is_anom,
             "label": label,
             "features": dict(zip(FEATURE_NAMES, feats)),
             "model_algorithm": worst_algo,
-            "model_version": "1.1",
-            "metrics": {"test_auc": "n/a (child-propagated)"},
+            "model_version": "1.2",
+            "metrics": {"evaluation_note": "Propagated from unpacked inner archive entries"},
         }
 
     if archive.get("has_unscanned_entries") or archive.get("has_encrypted_entries"):
         return {
             "available": False,
+            "score_type": "unscanned",
+            "probability_calibrated": False,
+            "calibrated_probability": None,
             "malicious_probability": None,
             "anomaly_score": None,
             "threshold": 0.58,
@@ -285,27 +418,30 @@ def _predict_archive(static: Dict[str, Any], feats: List[float]) -> Dict[str, An
             "label": "inconclusive",
             "features": dict(zip(FEATURE_NAMES, feats)),
             "model_algorithm": "ArchiveChildPropagation (unscanned)",
-            "model_version": "1.1",
-            "metrics": {"test_auc": "n/a (unscanned)"},
+            "model_version": "1.2",
+            "metrics": {"evaluation_note": "Unscanned/encrypted inner entries"},
             "note": "Inner archive payload could not be extracted for ML inspection.",
         }
 
     return {
         "available": True,
-        "malicious_probability": 0.08,
+        "score_type": "structural_heuristic_score",
+        "probability_calibrated": False,
+        "calibrated_probability": None,
+        "malicious_probability": None,
         "anomaly_score": 0.08,
         "threshold": 0.58,
         "is_anomaly": False,
-        "label": "benign",
+        "label": "baseline",
         "features": dict(zip(FEATURE_NAMES, feats)),
         "model_algorithm": worst_algo,
-        "model_version": "1.1",
-        "metrics": {"test_auc": "n/a (empty-archive)"},
+        "model_version": "1.2",
+        "metrics": {"evaluation_note": "Empty archive"},
     }
 
 
 def _predict_script_or_text(static: Dict[str, Any], feats: List[float]) -> Dict[str, Any]:
-    """Domain-appropriate anomaly scorer for non-PE scripts, configs, and text artifacts."""
+    """Heuristic anomaly scorer for non-PE scripts, configs, and text artifacts."""
     eff_entropy = float(static.get("entropy", 0.0))
     apis = static.get("suspicious_apis") or []
     scripts = static.get("script_indicators") or []
@@ -318,22 +454,27 @@ def _predict_script_or_text(static: Dict[str, Any], feats: List[float]) -> Dict[
     raw += min(0.40, len(apis) * 0.12)
     raw += min(0.55, len(scripts) * 0.22)
 
-    prob = round(min(0.99, max(0.02, raw)), 4)
+    score = round(min(0.99, max(0.02, raw)), 4)
     thresh = 0.55
-    is_anom = prob >= thresh
-    label = "malicious" if prob >= 0.72 else ("suspicious" if is_anom else "benign")
+    is_anom = score >= thresh
+    label = "suspicious_script" if is_anom else "baseline_script"
 
     return {
         "available": True,
-        "malicious_probability": prob,
-        "anomaly_score": prob,
+        "score_type": "script_heuristic_score",
+        "probability_calibrated": False,
+        "is_prototype": False,
+        "calibrated_probability": None,
+        "malicious_probability": None,
+        "anomaly_score": score,
         "threshold": thresh,
         "is_anomaly": bool(is_anom),
         "label": label,
         "features": dict(zip(FEATURE_NAMES, feats)),
         "model_algorithm": "ScriptBehaviorAnomaly",
-        "model_version": "1.1",
-        "metrics": {"test_auc": "n/a (non-PE)"},
+        "model_version": "1.2",
+        "metrics": {"evaluation_note": "Rule-based script anomaly score (non-PE)"},
+        "note": "Script heuristic score; not a calibrated PE malware probability.",
     }
 
 
@@ -345,10 +486,49 @@ def predict(static: Dict[str, Any]) -> Dict[str, Any]:
         return _predict_document(static, feats)
     if not (static.get("pe") or {}).get("is_pe"):
         return _predict_script_or_text(static, feats)
-    bundle = _load_bundle()
+
+    # 1. Prefer calibrated supervised PE model trained on a real labeled dataset
+    sup_bundle = _load_supervised_bundle()
+    if sup_bundle is not None:
+        feat_names = sup_bundle.get("feature_names") or PE_FEATURE_NAMES
+        pe_vec = featurize_pe_static(static) if feat_names == PE_FEATURE_NAMES else feats
+        x_raw = np.array(pe_vec, dtype=float).reshape(1, -1)
+        x_imp = sup_bundle["imputer"].transform(x_raw)
+        prob = float(sup_bundle["calibrated_estimator"].predict_proba(x_imp)[0, 1])
+        thresh = float(sup_bundle.get("threshold", 0.5))
+        is_mal = prob >= thresh
+        label = "malicious" if is_mal else ("suspicious" if prob >= max(0.35, thresh * 0.7) else "benign")
+        explanations = _explain_supervised(sup_bundle, x_imp, feat_names)
+        return {
+            "available": True,
+            "score_type": "calibrated_malware_probability",
+            "probability_calibrated": True,
+            "is_prototype": bool(sup_bundle.get("is_prototype", False)),
+            "dataset_source": sup_bundle.get("dataset_source", "unknown"),
+            "calibrated_probability": round(prob, 4),
+            "malicious_probability": round(prob, 4),
+            "anomaly_score": None,
+            "threshold": round(thresh, 4),
+            "is_anomaly": bool(is_mal),
+            "label": label,
+            "features": dict(zip(feat_names, pe_vec)),
+            "feature_importance": sup_bundle.get("feature_importance", {}),
+            "explanations": explanations,
+            "model_algorithm": sup_bundle.get("algorithm", "SupervisedCalibrated"),
+            "model_version": "2.0",
+            "metrics": sup_bundle.get("metrics", {}),
+            "split_strategy": sup_bundle.get("split_strategy"),
+        }
+
+    # 2. Fallback: Unsupervised Isolation Forest (prototype when trained on synthetic data)
+    bundle = _load_iforest_bundle()
     if bundle is None:
         return {
             "available": False,
+            "score_type": "unavailable",
+            "probability_calibrated": False,
+            "is_prototype": True,
+            "calibrated_probability": None,
             "malicious_probability": None,
             "anomaly_score": None,
             "is_anomaly": None,
@@ -360,21 +540,28 @@ def predict(static: Dict[str, Any]) -> Dict[str, Any]:
     model: PureIsolationForest = bundle["model"]
     x = np.array(feats, dtype=float).reshape(1, -1)
     raw_score = float(model.score_samples(x)[0])
-
-    # Calibrate raw isolation score (typically ~0.35..0.75) into 0..1 around threshold
-    prob = 1.0 / (1.0 + math.exp(-(raw_score - model.threshold) * 14.0))
     is_anomaly = raw_score >= model.threshold
-    label = "malicious" if prob >= 0.65 else ("suspicious" if is_anomaly else "benign")
+    is_proto = bool(bundle.get("is_prototype", True))
 
     return {
         "available": True,
-        "malicious_probability": round(prob, 4),
+        "score_type": "unsupervised_anomaly_score",
+        "probability_calibrated": False,
+        "is_prototype": is_proto,
+        "dataset_source": bundle.get("dataset_source", "synthetic_prototype"),
+        "calibrated_probability": None,
+        "malicious_probability": None,
         "anomaly_score": round(raw_score, 4),
         "threshold": round(model.threshold, 4),
         "is_anomaly": bool(is_anomaly),
-        "label": label,
+        "label": "anomalous" if is_anomaly else "baseline",
         "features": dict(zip(FEATURE_NAMES, feats)),
+        "explanations": _explain_iforest(model, feats, FEATURE_NAMES),
         "model_algorithm": bundle["algorithm"],
         "model_version": bundle["version"],
         "metrics": bundle.get("metrics", {}),
+        "note": (
+            "Unsupervised Isolation Forest anomaly score (NOT a calibrated malware probability). "
+            + ("Prototype baseline model trained on synthetic distributions." if is_proto else "")
+        ).strip(),
     }
