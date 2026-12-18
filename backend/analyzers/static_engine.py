@@ -7,11 +7,18 @@ import re
 import tempfile
 import zipfile
 import zlib
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List
 
 import config
+from analyzers.format_parsers import (
+    analyze_elf as _analyze_elf,
+    analyze_ole as _analyze_ole,
+    analyze_script as _analyze_script,
+)
 from utils.file_utils import (
+    SCRIPT_EXTENSIONS,
     detect_file_info,
     entropy_chunks,
     extract_strings,
@@ -23,10 +30,17 @@ from utils.file_utils import (
 SUSPICIOUS_APIS: Dict[str, str] = {
     "VirtualAlloc": "Dynamic memory allocation often used for shellcode buffers (T1055)",
     "VirtualAllocEx": "Remote process memory allocation — process injection (T1055.002)",
+    "VirtualProtect": "Memory page protection change (T1055)",
+    "VirtualProtectEx": "Cross-process memory protection change (T1055.002)",
     "WriteProcessMemory": "Cross-process memory write — process injection (T1055.002)",
     "CreateRemoteThread": "Remote thread execution in target process (T1055.003)",
+    "CreateRemoteThreadEx": "Extended remote thread execution (T1055.003)",
     "NtCreateThreadEx": "Low-level remote thread creation (T1055.003)",
     "QueueUserAPC": "APC injection primitive (T1055.004)",
+    "NtUnmapViewOfSection": "Section unmapping — process hollowing primitive (T1055.012)",
+    "GetThreadContext": "Thread context read — hollowing/hijacking primitive (T1055)",
+    "SetThreadContext": "Thread context overwrite — hollowing/hijacking primitive (T1055)",
+    "ResumeThread": "Suspended thread resumption (T1055.012)",
     "LoadLibraryA": "Dynamic DLL resolution (T1129)",
     "LoadLibraryW": "Dynamic DLL resolution (T1129)",
     "GetProcAddress": "Runtime API resolution to evade static IAT inspection (T1129)",
@@ -36,19 +50,27 @@ SUSPICIOUS_APIS: Dict[str, str] = {
     "CreateProcessA": "Child process spawning (T1059)",
     "CreateProcessW": "Child process spawning (T1059)",
     "URLDownloadToFileA": "Direct payload download over HTTP/S (T1105)",
+    "URLDownloadToFileW": "Direct payload download over HTTP/S (T1105)",
     "InternetOpenA": "WinINet network initialization (T1071.001)",
+    "InternetOpenW": "WinINet network initialization (T1071.001)",
     "InternetReadFile": "HTTP C2 response read (T1071.001)",
     "HttpSendRequestA": "HTTP C2 beacon transmission (T1071.001)",
+    "HttpSendRequestW": "HTTP C2 beacon transmission (T1071.001)",
     "WinHttpOpen": "WinHTTP C2 communication (T1071.001)",
     "WSAStartup": "Raw Winsock networking (T1095)",
     "RegSetValueExA": "Registry modification / Run-key persistence (T1547.001)",
+    "RegSetValueExW": "Registry modification / Run-key persistence (T1547.001)",
     "RegCreateKeyExA": "Registry key creation / persistence (T1547.001)",
+    "RegCreateKeyExW": "Registry key creation / persistence (T1547.001)",
     "SetWindowsHookExA": "Input/window hook installation — keylogging (T1056.001)",
+    "SetWindowsHookExW": "Input/window hook installation — keylogging (T1056.001)",
     "GetAsyncKeyState": "Keyboard state polling — keylogging (T1056.001)",
     "CryptEncrypt": "Symmetric encryption — potential ransomware impact (T1486)",
+    "CryptDecrypt": "Symmetric decryption primitive (T1140)",
     "BCryptEncrypt": "CNG encryption API (T1486)",
     "CryptGenRandom": "Cryptographic key/nonce generation",
     "OpenProcess": "Handle acquisition to external processes (T1057)",
+    "OpenProcessToken": "Process token inspection/manipulation (T1134)",
     "Process32First": "Running process enumeration (T1057)",
     "IsDebuggerPresent": "User-mode anti-debugging check (T1622)",
     "CheckRemoteDebuggerPresent": "Remote debugger detection (T1622)",
@@ -59,8 +81,69 @@ SUSPICIOUS_APIS: Dict[str, str] = {
     "LockResource": "Embedded resource/payload extraction (T1027)",
     "AdjustTokenPrivileges": "Access token privilege manipulation (T1134)",
     "OpenSCManagerA": "Service Control Manager access — service persistence (T1543.003)",
+    "OpenSCManagerW": "Service Control Manager access — service persistence (T1543.003)",
     "CreateServiceA": "Windows service installation (T1543.003)",
+    "CreateServiceW": "Windows service installation (T1543.003)",
 }
+
+API_COMBINATIONS: List[Dict[str, Any]] = [
+    {
+        "name": "Process Injection Cluster",
+        "mitre_id": "T1055.002",
+        "description": "Remote allocation + cross-process write + remote thread/APC execution APIs",
+        "groups": [
+            {"VirtualAllocEx", "VirtualProtectEx"},
+            {"WriteProcessMemory"},
+            {"CreateRemoteThread", "CreateRemoteThreadEx", "NtCreateThreadEx", "QueueUserAPC"},
+        ],
+    },
+    {
+        "name": "Process Hollowing Cluster",
+        "mitre_id": "T1055.012",
+        "description": "Process creation + section unmapping + thread context/resume APIs",
+        "groups": [
+            {"CreateProcessA", "CreateProcessW"},
+            {"NtUnmapViewOfSection"},
+            {"SetThreadContext", "ResumeThread", "WriteProcessMemory"},
+        ],
+    },
+    {
+        "name": "Dynamic API Resolution Cluster",
+        "mitre_id": "T1129",
+        "description": "Combined LoadLibrary + GetProcAddress runtime symbol resolution",
+        "groups": [
+            {"LoadLibraryA", "LoadLibraryW"},
+            {"GetProcAddress"},
+        ],
+    },
+    {
+        "name": "Download & Execute Cluster",
+        "mitre_id": "T1105",
+        "description": "Network download/HTTP APIs paired with process/shell launch APIs",
+        "groups": [
+            {"URLDownloadToFileA", "URLDownloadToFileW", "InternetOpenA", "InternetOpenW", "WinHttpOpen"},
+            {"CreateProcessA", "CreateProcessW", "ShellExecuteA", "ShellExecuteW", "WinExec"},
+        ],
+    },
+    {
+        "name": "Keylogging Input Hook Cluster",
+        "mitre_id": "T1056.001",
+        "description": "Hook installation combined with keyboard state polling",
+        "groups": [
+            {"SetWindowsHookExA", "SetWindowsHookExW"},
+            {"GetAsyncKeyState"},
+        ],
+    },
+    {
+        "name": "Windows Service Persistence Cluster",
+        "mitre_id": "T1543.003",
+        "description": "SCM handle acquisition paired with service creation",
+        "groups": [
+            {"OpenSCManagerA", "OpenSCManagerW"},
+            {"CreateServiceA", "CreateServiceW"},
+        ],
+    },
+]
 
 SCRIPT_SIGNATURES: List[tuple[str, re.Pattern[str], str, str]] = [
     ("Encoded PowerShell", re.compile(r"(?:-enc|-encodedcommand|FromBase64String)\b", re.I), "T1059.001", "Obfuscated/Base64 PowerShell command execution"),
@@ -94,12 +177,15 @@ KNOWN_PACKER_SECTIONS = {
     ".mpress1", ".mpress2", ".RLPack", ".boom", ".y0da",
 }
 
+PDF_OBJ_RE = re.compile(rb"(\d+)\s+(\d+)\s+obj\b([\s\S]*?)\bendobj\b")
 PDF_STREAM_RE = re.compile(rb"\bstream\r?\n([\s\S]*?)\r?\n?endstream")
 PDF_HEX_NAME_RE = re.compile(rb"/[A-Za-z0-9_.\-]*#[0-9A-Fa-f]{2}[A-Za-z0-9_.\-#]*")
 PDF_HEX_BYTE_RE = re.compile(rb"#([0-9A-Fa-f]{2})")
 PDF_FILESPEC_RE = re.compile(rb"/(?:F|UF)\s*\(([^)]{1,180})\)")
 PDF_URI_VAL_RE  = re.compile(rb"/URI\s*\(([^)]{4,512})\)")
 COMPRESSED_FILTERS = (b"/FlateDecode", b"/DCTDecode", b"/JPXDecode", b"/LZWDecode", b"/CCITTFaxDecode")
+PDF_MAX_OBJECTS = 4000
+PDF_MAX_DECOMPRESSED_BYTES = 1024 * 1024
 
 
 def _decode_pdf_hex_name(token: bytes) -> str:
@@ -143,74 +229,119 @@ def _extract_printable_from_bytes(blob: bytes, min_len: int = 6) -> List[str]:
     return out
 
 
+def _process_pdf_stream(
+    dict_window: bytes,
+    stream_bytes: bytes,
+    counters: Dict[str, int],
+    unpacked_objstm_parts: List[bytes],
+    extra_ioc_strings: List[str],
+    high_entropy_active_streams: List[str],
+) -> bool:
+    """Process one PDF stream strictly scoped to its owning object's dictionary."""
+    is_std_compressed = any(flt in dict_window for flt in COMPRESSED_FILTERS)
+    is_objstm = b"/ObjStm" in dict_window
+    is_embedded = b"/EmbeddedFile" in dict_window
+    is_js_stream = b"/JavaScript" in dict_window or b"/JS" in dict_window
+
+    if b"/FlateDecode" in dict_window:
+        counters["flate"] += 1
+    if b"/DCTDecode" in dict_window:
+        counters["dct"] += 1
+
+    payload_bytes = stream_bytes
+    if b"/FlateDecode" in dict_window and (is_objstm or is_embedded or is_js_stream):
+        try:
+            payload_bytes = zlib.decompress(stream_bytes)[:PDF_MAX_DECOMPRESSED_BYTES]
+            if is_objstm:
+                counters["objstm_unpacked"] += 1
+        except Exception:
+            payload_bytes = stream_bytes
+
+    embedded_exe = False
+    if is_objstm:
+        unpacked_objstm_parts.append(payload_bytes)
+        extra_ioc_strings.extend(_extract_printable_from_bytes(payload_bytes))
+    elif is_embedded or is_js_stream:
+        extra_ioc_strings.extend(_extract_printable_from_bytes(payload_bytes))
+        s_ent = shannon_entropy(stream_bytes)
+        if s_ent >= 7.2 and len(stream_bytes) >= 256:
+            high_entropy_active_streams.append(
+                f"High-entropy active PDF stream ({round(s_ent, 2)}/8.0, {len(stream_bytes)} B)"
+            )
+        if payload_bytes.lstrip().startswith((b"MZ", b"\x7fELF")):
+            embedded_exe = True
+    elif is_std_compressed:
+        counters["excluded"] += 1
+    return embedded_exe
+
+
 def _analyze_pdf(path: Path, raw_entropy: float) -> Dict[str, Any]:
-    """Parse PDF structure, unpack /ObjStm, decode #XX names, and separate stream vs structural entropy."""
+    """Parse PDF structure strictly within obj..endobj boundaries, unpack /ObjStm, decode #XX names."""
     data = path.read_bytes()[:8 * 1024 * 1024]
 
-    structural_only_parts: List[bytes] = []  # outside all streams (for structural tag scanning & structural entropy)
-    unpacked_objstm_parts: List[bytes] = []  # decompressed /ObjStm payloads
+    structural_only_parts: List[bytes] = []
+    unpacked_objstm_parts: List[bytes] = []
     extra_ioc_strings: List[str] = []
+    parse_warnings: List[str] = []
 
-    last_end = 0
-    flate_count = 0
-    dct_count = 0
-    excluded_compressed = 0
-    objstm_unpacked = 0
+    counters = {"flate": 0, "dct": 0, "excluded": 0, "objstm_unpacked": 0}
     high_entropy_active_streams: List[str] = []
     embedded_exe_magic = False
+    object_count = 0
 
-    for m in PDF_STREAM_RE.finditer(data):
-        # Text/objects strictly outside `stream ... endstream`
-        structural_only_parts.append(data[last_end:m.start(1)])
-        stream_bytes = m.group(1)
-        win_start = max(0, m.start() - 1024)
-        obj_pos = data.rfind(b"obj", win_start, m.start())
-        dict_start = obj_pos if obj_pos != -1 else data.rfind(b"<<", win_start, m.start())
+    # Collect stream spans + owning object dictionary strictly scoped to `obj ... endobj`
+    stream_entries: List[tuple[int, int, bytes]] = []
+    covered_obj_spans: List[tuple[int, int]] = []
+
+    for m_obj in PDF_OBJ_RE.finditer(data):
+        object_count += 1
+        if object_count > PDF_MAX_OBJECTS:
+            parse_warnings.append(f"PDF object scan capped at {PDF_MAX_OBJECTS} objects")
+            break
+        obj_start, obj_end = m_obj.start(), m_obj.end()
+        covered_obj_spans.append((obj_start, obj_end))
+        obj_body = m_obj.group(3)
+        body_offset = m_obj.start(3)
+
+        sm = PDF_STREAM_RE.search(obj_body)
+        if sm:
+            dict_window = obj_body[:sm.start()]
+            abs_payload_start = body_offset + sm.start(1)
+            abs_payload_end = body_offset + sm.end(1)
+            stream_entries.append((abs_payload_start, abs_payload_end, dict_window))
+
+    # Fallback for malformed PDFs that have `stream ... endstream` outside `obj ... endobj`
+    def _inside_covered(pos: int) -> bool:
+        return any(s <= pos < e for s, e in covered_obj_spans)
+
+    for sm in PDF_STREAM_RE.finditer(data):
+        if _inside_covered(sm.start()):
+            continue
+        prev_endobj = data.rfind(b"endobj", 0, sm.start())
+        win_floor = (prev_endobj + 6) if prev_endobj != -1 else 0
+        dict_start = data.rfind(b"<<", win_floor, sm.start())
         if dict_start == -1:
-            dict_start = max(0, m.start() - 512)
-        dict_window = data[dict_start:m.start()]
+            dict_start = win_floor
+        stream_entries.append((sm.start(1), sm.end(1), data[dict_start:sm.start()]))
 
-        is_std_compressed = any(flt in dict_window for flt in COMPRESSED_FILTERS)
-        is_objstm = b"/ObjStm" in dict_window
-        is_embedded = b"/EmbeddedFile" in dict_window
-        is_js_stream = b"/JavaScript" in dict_window or b"/JS" in dict_window
+    stream_entries.sort(key=lambda t: t[0])
 
-        if b"/FlateDecode" in dict_window:
-            flate_count += 1
-        if b"/DCTDecode" in dict_window:
-            dct_count += 1
-
-        # Unpack /ObjStm streams (and /EmbeddedFile if compressed) so hidden tags/IOCs are exposed
-        payload_bytes = stream_bytes
-        if b"/FlateDecode" in dict_window and (is_objstm or is_embedded or is_js_stream):
-            try:
-                payload_bytes = zlib.decompress(stream_bytes)[:1024 * 1024]
-                if is_objstm:
-                    objstm_unpacked += 1
-            except Exception:
-                payload_bytes = stream_bytes
-
-        if is_objstm:
-            unpacked_objstm_parts.append(payload_bytes)
-            extra_ioc_strings.extend(_extract_printable_from_bytes(payload_bytes))
-        elif is_embedded or is_js_stream:
-            extra_ioc_strings.extend(_extract_printable_from_bytes(payload_bytes))
-            s_ent = shannon_entropy(stream_bytes)
-            if s_ent >= 7.2 and len(stream_bytes) >= 256:
-                high_entropy_active_streams.append(
-                    f"High-entropy active PDF stream ({round(s_ent, 2)}/8.0, {len(stream_bytes)} B)"
-                )
-            if payload_bytes.lstrip().startswith((b"MZ", b"\x7fELF")):
-                embedded_exe_magic = True
-        elif is_std_compressed:
-            excluded_compressed += 1
-        else:
-            # Uncompressed page content streams (BT..ET) stay out of structural_only_parts
-            # so benign prose explaining "/OpenAction" doesn't spoof structural triggers,
-            # while URI strings inside content streams are still caught by ioc_engine.
-            pass
-
-        last_end = m.end(1)
+    last_end = 0
+    for p_start, p_end, dict_window in stream_entries:
+        if p_start < last_end:
+            continue
+        structural_only_parts.append(data[last_end:p_start])
+        stream_bytes = data[p_start:p_end]
+        if _process_pdf_stream(
+            dict_window,
+            stream_bytes,
+            counters,
+            unpacked_objstm_parts,
+            extra_ioc_strings,
+            high_entropy_active_streams,
+        ):
+            embedded_exe_magic = True
+        last_end = p_end
 
     structural_only_parts.append(data[last_end:])
 
@@ -221,7 +352,6 @@ def _analyze_pdf(path: Path, raw_entropy: float) -> Dict[str, Any]:
     # Decode hex-escaped PDF names (#61 -> a) on structural dictionaries/unpacked /ObjStm
     norm_structural_bytes, hex_obfuscated_tags = _decode_pdf_hex_names_in_bytes(raw_structural_bytes)
 
-    # Track counts: distinguish direct tags vs decoded obfuscated tags
     primitives: Dict[str, int] = {}
     active_hits: List[Dict[str, str]] = []
 
@@ -279,14 +409,15 @@ def _analyze_pdf(path: Path, raw_entropy: float) -> Dict[str, Any]:
 
     return {
         "is_pdf": True,
+        "object_count": object_count,
         "raw_entropy": raw_entropy,
         "structural_entropy": structural_entropy,
         "entropy_profile": entropy_chunks(raw_structural_bytes) if raw_structural_bytes else [],
         "compressed_streams": {
-            "flate_decode": flate_count,
-            "dct_decode": dct_count,
-            "total_excluded": excluded_compressed,
-            "objstm_unpacked": objstm_unpacked,
+            "flate_decode": counters["flate"],
+            "dct_decode": counters["dct"],
+            "total_excluded": counters["excluded"],
+            "objstm_unpacked": counters["objstm_unpacked"],
         },
         "primitives": primitives,
         "hex_obfuscated_tags": hex_obfuscated_tags,
@@ -298,6 +429,7 @@ def _analyze_pdf(path: Path, raw_entropy: float) -> Dict[str, Any]:
         "embedded_executable": embedded_exe_magic,
         "high_entropy_active_streams": high_entropy_active_streams,
         "structural_anomalies": structural_anomalies,
+        "parse_warnings": parse_warnings,
         "extra_ioc_strings": extra_ioc_strings,
     }
 
@@ -333,35 +465,209 @@ def _analyze_ooxml(path: Path, raw_entropy: float) -> Dict[str, Any]:
     }
 
 
+PE_MAX_RESOURCES = 256
+PE_OVERLAY_MAX_SCAN = 4 * 1024 * 1024
+
+
+def _inspect_pe_timestamp(ts: int) -> tuple[str | None, List[str]]:
+    anomalies: List[str] = []
+    ts_utc: str | None = None
+    if ts == 0:
+        anomalies.append("Zero compile timestamp (TimeDateStamp == 0)")
+    else:
+        try:
+            dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+            ts_utc = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            now_ts = int(datetime.now(timezone.utc).timestamp())
+            if ts < 788918400:  # pre-1995
+                anomalies.append(f"Suspicious pre-1995 compile timestamp ({ts_utc})")
+            elif ts > now_ts + 86400:
+                anomalies.append(f"Future compile timestamp ({ts_utc})")
+            if ts == 0x2A425E19:
+                anomalies.append("Known Delphi linker epoch timestamp (1992-06-19)")
+        except Exception:
+            anomalies.append(f"Invalid compile timestamp ({ts})")
+    return ts_utc, anomalies
+
+
+def _inspect_pe_resources(pe: Any) -> Dict[str, Any]:
+    res_types: Dict[str, int] = {}
+    res_count = 0
+    total_bytes = 0
+    max_ent = 0.0
+    anomalies: List[str] = []
+    embedded_exe = False
+
+    if not hasattr(pe, "DIRECTORY_ENTRY_RESOURCE"):
+        return {
+            "has_resources": False,
+            "resource_count": 0,
+            "resource_total_bytes": 0,
+            "resource_types": {},
+            "resource_max_entropy": 0.0,
+            "resource_anomalies": [],
+        }
+
+    import pefile
+
+    def _walk(entries: Any, rtype: str) -> None:
+        nonlocal res_count, total_bytes, max_ent, embedded_exe
+        for entry in entries:
+            if res_count >= PE_MAX_RESOURCES:
+                return
+            if hasattr(entry, "directory"):
+                next_type = rtype
+                if not rtype:
+                    if getattr(entry, "name", None):
+                        next_type = str(entry.name)
+                    else:
+                        next_type = pefile.RESOURCE_TYPE.get(entry.struct.Id, f"TYPE_{entry.struct.Id}")
+                _walk(entry.directory.entries, next_type)
+            elif hasattr(entry, "data"):
+                res_count += 1
+                size = int(entry.data.struct.Size)
+                total_bytes += size
+                res_types[rtype or "UNKNOWN"] = res_types.get(rtype or "UNKNOWN", 0) + 1
+                try:
+                    raw = pe.get_data(entry.data.struct.OffsetToData, min(size, 512 * 1024))
+                except Exception:
+                    raw = b""
+                if raw:
+                    ent = round(shannon_entropy(raw), 4)
+                    if ent > max_ent:
+                        max_ent = ent
+                    if ent >= 7.2 and size >= 2048:
+                        anomalies.append(f"High-entropy resource {rtype} ({ent}, {size} B)")
+                    if raw.startswith((b"MZ", b"\x7fELF")):
+                        embedded_exe = True
+                        anomalies.append(f"Embedded executable header inside {rtype} resource")
+
+    try:
+        _walk(pe.DIRECTORY_ENTRY_RESOURCE.entries, "")
+    except Exception:
+        anomalies.append("Partial resource directory parse error")
+
+    return {
+        "has_resources": True,
+        "resource_count": res_count,
+        "resource_total_bytes": total_bytes,
+        "resource_types": res_types,
+        "resource_max_entropy": max_ent,
+        "resource_embedded_executable": embedded_exe,
+        "resource_anomalies": anomalies,
+    }
+
+
+def _inspect_pe_overlay(path: Path, pe: Any, sec_dir_end: int = 0) -> Dict[str, Any]:
+    file_size = path.stat().st_size
+    if pe.sections:
+        pe_end = max(int(s.PointerToRawData) + int(s.SizeOfRawData) for s in pe.sections)
+    else:
+        pe_end = int(pe.OPTIONAL_HEADER.SizeOfHeaders)
+    if 0 < sec_dir_end <= file_size:
+        pe_end = max(pe_end, sec_dir_end)
+    if file_size <= pe_end or pe_end <= 0:
+        return {
+            "has_overlay": False,
+            "overlay_offset": None,
+            "overlay_size": 0,
+            "overlay_ratio": 0.0,
+            "overlay_entropy": 0.0,
+            "overlay_embedded_executable": False,
+        }
+    overlay_size = file_size - pe_end
+    with open(path, "rb") as fh:
+        fh.seek(pe_end)
+        sample = fh.read(min(overlay_size, PE_OVERLAY_MAX_SCAN))
+    ov_ent = round(shannon_entropy(sample), 4) if sample else 0.0
+    ov_exe = sample.lstrip().startswith((b"MZ", b"\x7fELF", b"PK\x03\x04", b"%PDF"))
+    return {
+        "has_overlay": True,
+        "overlay_offset": pe_end,
+        "overlay_size": overlay_size,
+        "overlay_ratio": round(overlay_size / max(1, file_size), 4),
+        "overlay_entropy": ov_ent,
+        "overlay_embedded_executable": ov_exe,
+    }
+
+
 def _safe_pe(path: Path) -> Dict[str, Any]:
-    """Best-effort PE header parsing; returns {} for non-PE files."""
+    """Best-effort comprehensive PE parsing; returns {} for non-PE files."""
     try:
         import pefile
         pe = pefile.PE(str(path), fast_load=True)
         pe.parse_data_directories(directories=[
             pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
             pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"],
+            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"],
+            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"],
+            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DEBUG"],
+            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_TLS"],
+            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_BASERELOC"],
         ])
     except Exception:
         return {}
 
+    ep_rva = int(pe.OPTIONAL_HEADER.AddressOfEntryPoint)
+    ep_section: str | None = None
+    ep_sec_info: Dict[str, Any] | None = None
+
     sections = []
-    for s in pe.sections:
+    section_anomalies: List[str] = []
+    for idx, s in enumerate(pe.sections):
         try:
             name = s.Name.decode(errors="ignore").rstrip("\x00") or "?"
         except Exception:
             name = "?"
         chars = int(s.Characteristics)
-        is_exec = bool(chars & 0x20000000)
+        is_read = bool(chars & 0x40000000)
         is_write = bool(chars & 0x80000000)
-        sections.append({
+        is_exec = bool(chars & 0x20000000)
+        vaddr = int(s.VirtualAddress)
+        vsize = int(s.Misc_VirtualSize)
+        rsize = int(s.SizeOfRawData)
+        ent = round(s.get_entropy(), 4)
+        sec_rec = {
             "name": name,
-            "virtual_size": int(s.Misc_VirtualSize),
-            "raw_size": int(s.SizeOfRawData),
-            "entropy": round(s.get_entropy(), 4),
+            "virtual_address": hex(vaddr),
+            "virtual_size": vsize,
+            "raw_size": rsize,
+            "pointer_to_raw_data": int(s.PointerToRawData),
+            "entropy": ent,
             "characteristics": hex(chars),
+            "readable": is_read,
+            "writable": is_write,
+            "executable": is_exec,
             "rwx": is_exec and is_write,
-        })
+            "is_last": idx == len(pe.sections) - 1,
+        }
+        sections.append(sec_rec)
+
+        if vaddr <= ep_rva < vaddr + max(vsize, rsize, 1):
+            ep_section = name
+            ep_sec_info = sec_rec
+
+        if is_exec and is_write:
+            section_anomalies.append(f"RWX section permissions on {name}")
+        if rsize == 0 and vsize > 0:
+            section_anomalies.append(f"Zero raw size with non-zero virtual size on {name}")
+        elif rsize > 0 and vsize > rsize * 4 and vsize > 65536:
+            section_anomalies.append(f"High virtual-to-raw expansion on {name} ({vsize} vs {rsize})")
+
+    ep_anomalies: List[str] = []
+    if ep_rva == 0 and not pe.is_dll():
+        ep_anomalies.append("Entry point RVA is 0x0 on non-DLL executable")
+    elif ep_section is None and ep_rva != 0:
+        ep_anomalies.append(f"Entry point {hex(ep_rva)} falls outside all PE sections")
+    elif ep_sec_info is not None:
+        if not ep_sec_info["executable"]:
+            ep_anomalies.append(f"Entry point in non-executable section {ep_section}")
+        if ep_sec_info["writable"]:
+            ep_anomalies.append(f"Entry point in writable section {ep_section}")
+        if ep_sec_info["entropy"] >= 7.0:
+            ep_anomalies.append(f"Entry point in high-entropy section {ep_section} ({ep_sec_info['entropy']})")
+        if ep_sec_info["is_last"] and len(sections) > 1 and ep_section != ".text":
+            ep_anomalies.append(f"Entry point located in last section {ep_section}")
 
     imports: List[Dict[str, Any]] = []
     if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
@@ -383,18 +689,67 @@ def _safe_pe(path: Path) -> Dict[str, Any]:
         0xAA64: "ARM64",
     }.get(pe.FILE_HEADER.Machine, hex(pe.FILE_HEADER.Machine))
 
+    ts = int(pe.FILE_HEADER.TimeDateStamp)
+    ts_utc, ts_anomalies = _inspect_pe_timestamp(ts)
+
+    sec_dir = pe.OPTIONAL_HEADER.DATA_DIRECTORY[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"]]
+    has_sig = bool(sec_dir.VirtualAddress > 0 and sec_dir.Size > 0)
+    sig_note = (
+        "Security directory (Authenticode) present; cryptographic certificate chain verification is NOT performed offline."
+        if has_sig else
+        "No Authenticode security directory present."
+    )
+
+    res_summary = _inspect_pe_resources(pe)
+    sec_dir_end = (int(sec_dir.VirtualAddress) + int(sec_dir.Size)) if has_sig else 0
+    overlay = _inspect_pe_overlay(path, pe, sec_dir_end=sec_dir_end)
+
+    tls_callbacks = 0
+    has_tls = hasattr(pe, "DIRECTORY_ENTRY_TLS")
+    if has_tls and getattr(pe.DIRECTORY_ENTRY_TLS, "struct", None):
+        tls_callbacks = 1
+
+    dll_chars = int(pe.OPTIONAL_HEADER.DllCharacteristics)
+    try:
+        imphash = pe.get_imphash()
+    except Exception:
+        imphash = ""
+
     return {
         "is_pe": True,
         "arch": arch,
         "is_dll": bool(pe.is_dll()),
         "is_exe": bool(pe.is_exe()),
         "is_driver": bool(pe.is_driver()),
-        "timestamp": int(pe.FILE_HEADER.TimeDateStamp),
+        "timestamp": ts,
+        "timestamp_utc": ts_utc,
+        "timestamp_anomalies": ts_anomalies,
         "image_base": hex(pe.OPTIONAL_HEADER.ImageBase),
-        "entry_point": hex(pe.OPTIONAL_HEADER.AddressOfEntryPoint),
+        "size_of_image": int(pe.OPTIONAL_HEADER.SizeOfImage),
+        "entry_point": hex(ep_rva),
+        "entry_point_section": ep_section,
+        "ep_anomalies": ep_anomalies,
         "subsystem": int(pe.OPTIONAL_HEADER.Subsystem),
+        "imphash": imphash,
+        "security_mitigations": {
+            "aslr": bool(dll_chars & 0x0040),
+            "dep": bool(dll_chars & 0x0100),
+            "cfg": bool(dll_chars & 0x4000),
+        },
+        "has_signature": has_sig,
+        "security_dir_offset": int(sec_dir.VirtualAddress) if has_sig else 0,
+        "security_dir_size": int(sec_dir.Size) if has_sig else 0,
+        "signature_verified": False,
+        "signature_note": sig_note,
+        "has_debug": hasattr(pe, "DIRECTORY_ENTRY_DEBUG"),
+        "has_relocations": hasattr(pe, "DIRECTORY_ENTRY_BASERELOC"),
+        "has_tls": has_tls,
+        "tls_callback_count": tls_callbacks,
+        **res_summary,
+        **overlay,
         "section_count": len(sections),
         "sections": sections,
+        "section_anomalies": section_anomalies,
         "imports": imports,
         "exports": exports,
         "import_dll_count": len(imports),
@@ -402,22 +757,93 @@ def _safe_pe(path: Path) -> Dict[str, Any]:
     }
 
 
-def _suspicious_api_hits(pe_info: Dict[str, Any], strings: List[str], is_document: bool) -> List[Dict[str, str]]:
-    seen: Dict[str, str] = {}
+def _suspicious_api_hits_separated(
+    pe_info: Dict[str, Any],
+    strings: List[str],
+    is_document: bool,
+) -> tuple[List[Dict[str, str]], List[Dict[str, str]], List[Dict[str, str]]]:
+    """Return (imported_apis, string_apis, combined_backward_compat) keeping sources strictly separate."""
+    imported_apis: List[Dict[str, str]] = []
+    seen_imp: set[str] = set()
     for entry in pe_info.get("imports", []):
+        dll = entry.get("dll", "?")
         for fn in entry.get("functions", []):
-            if fn in SUSPICIOUS_APIS and fn not in seen:
-                seen[fn] = SUSPICIOUS_APIS[fn]
+            if fn in SUSPICIOUS_APIS and fn not in seen_imp:
+                seen_imp.add(fn)
+                imported_apis.append({
+                    "api": fn,
+                    "dll": dll,
+                    "source": "pe_import",
+                    "reason": SUSPICIOUS_APIS[fn],
+                })
+
+    string_apis: List[Dict[str, str]] = []
+    seen_str: set[str] = set()
     if not is_document:
         for s in strings:
             for api, reason in SUSPICIOUS_APIS.items():
-                if api in s and api not in seen:
-                    seen[api] = f"{reason} [string reference]"
-                    if len(seen) >= 32:
+                if api in s and api not in seen_str:
+                    seen_str.add(api)
+                    string_apis.append({
+                        "api": api,
+                        "source": "extracted_string",
+                        "reason": f"{reason} [string reference]",
+                    })
+                    if len(string_apis) >= 32:
                         break
-            if len(seen) >= 32:
+            if len(string_apis) >= 32:
                 break
-    return [{"api": k, "reason": v} for k, v in seen.items()]
+
+    # Backward-compatible merged summary preserving source attribution
+    combined: List[Dict[str, str]] = list(imported_apis)
+    for item in string_apis:
+        if item["api"] not in seen_imp:
+            combined.append(item)
+
+    return imported_apis, string_apis, combined
+
+
+def _suspicious_api_hits(pe_info: Dict[str, Any], strings: List[str], is_document: bool) -> List[Dict[str, str]]:
+    return _suspicious_api_hits_separated(pe_info, strings, is_document)[2]
+
+
+def _detect_api_combinations(
+    imported_apis: List[Dict[str, str]],
+    string_apis: List[Dict[str, str]],
+) -> List[Dict[str, Any]]:
+    """Identify multi-API behavioral clusters and cite exact matched APIs + sources."""
+    sources_by_api: Dict[str, set[str]] = {}
+    for item in imported_apis:
+        sources_by_api.setdefault(item["api"], set()).add("pe_import")
+    for item in string_apis:
+        sources_by_api.setdefault(item["api"], set()).add("extracted_string")
+
+    all_apis = set(sources_by_api.keys())
+    clusters: List[Dict[str, Any]] = []
+    for spec in API_COMBINATIONS:
+        matched_groups: List[str] = []
+        matched_sources: set[str] = set()
+        ok = True
+        for grp in spec["groups"]:
+            hits = sorted(all_apis & grp)
+            if not hits:
+                ok = False
+                break
+            pick = hits[0]
+            matched_groups.append(pick)
+            matched_sources.update(sources_by_api[pick])
+        if ok:
+            clusters.append({
+                "name": spec["name"],
+                "mitre_id": spec["mitre_id"],
+                "description": spec["description"],
+                "apis": [
+                    {"api": a, "sources": sorted(sources_by_api[a])}
+                    for a in matched_groups
+                ],
+                "sources": sorted(matched_sources),
+            })
+    return clusters
 
 
 def _script_behavior_hits(strings: List[str], is_document: bool) -> List[Dict[str, str]]:
@@ -446,6 +872,12 @@ def _packer_hints(pe_info: Dict[str, Any]) -> List[str]:
             hints.append(f"High-entropy section: {sec['name']} ({sec['entropy']})")
         if sec.get("rwx"):
             hints.append(f"RWX (readable+writable+executable) section: {sec['name']}")
+    for anom in pe_info.get("ep_anomalies", []):
+        hints.append(anom)
+    if pe_info.get("overlay_embedded_executable"):
+        hints.append(f"Embedded executable signature inside PE overlay ({pe_info.get('overlay_size', 0):,} B)")
+    if pe_info.get("resource_embedded_executable"):
+        hints.append("Embedded executable signature inside PE resource")
     return hints
 
 
@@ -640,11 +1072,16 @@ def _analyze_archive(
                 "entropy": child_res.get("entropy"),
                 "static_risk_score": child_res.get("static_risk_score"),
                 "suspicious_apis": child_res.get("suspicious_apis", []),
+                "imported_apis": child_res.get("imported_apis", []),
+                "string_apis": child_res.get("string_apis", []),
+                "api_combinations": child_res.get("api_combinations", []),
                 "script_indicators": child_res.get("script_indicators", []),
                 "packer_hints": child_res.get("packer_hints", []),
                 "pe": child_res.get("pe") or {},
+                "elf": child_res.get("elf") or {},
                 "pdf": child_res.get("pdf") or {},
                 "ooxml": child_res.get("ooxml") or {},
+                "ole": child_res.get("ole") or {},
                 "encrypted": bool(was_enc),
                 "_static": child_res,
             })
@@ -686,8 +1123,21 @@ def analyze(
     is_pdf = mime_type == "application/pdf"
     is_ooxml = "officedocument" in mime_type or "macroEnabled" in mime_type
     is_ole = mime_type == "application/x-ole-storage"
+    is_elf = mime_type == "application/x-elf"
     is_archive = mime_type in ("application/zip", "application/gzip", "application/vnd.rar", "application/x-7z-compressed")
     is_document = is_pdf or is_ooxml or is_ole
+    is_script_candidate = (
+        not is_document
+        and not is_archive
+        and not is_elf
+        and (
+            path.suffix.lower() in SCRIPT_EXTENSIONS
+            or mime_type.startswith("text/")
+            or "javascript" in mime_type
+            or "vbscript" in mime_type
+            or "hta" in mime_type
+        )
+    )
 
     if _budget is None:
         _budget = {"files": 0, "bytes": 0}
@@ -721,15 +1171,39 @@ def analyze(
     else:
         strings = extract_strings(path)
 
-    pe_info = {} if (is_document or is_archive) else _safe_pe(path)
+    pe_info = {} if (is_document or is_archive or is_elf) else _safe_pe(path)
+    elf_info = _analyze_elf(path, strings) if is_elf else {}
     pdf_info = _analyze_pdf(path, raw_entropy) if is_pdf else {}
     ooxml_info = _analyze_ooxml(path, raw_entropy) if is_ooxml else {}
+    ole_info = _analyze_ole(path, raw_entropy) if is_ole else {}
+    script_analysis = _analyze_script(path, mime_type) if (is_script_candidate and not pe_info.get("is_pe")) else {}
 
     if pdf_info:
         extra_ioc_strings.extend(pdf_info.pop("extra_ioc_strings", []))
+    if ole_info:
+        extra_ioc_strings.extend(ole_info.pop("extra_ioc_strings", []))
+    if script_analysis:
+        extra_ioc_strings.extend(script_analysis.pop("extra_ioc_strings", []))
 
-    suspicious_apis = [] if is_archive else _suspicious_api_hits(pe_info, strings, is_document=is_document)
-    script_hits = [] if is_archive else _script_behavior_hits(strings, is_document=is_document)
+    if is_archive:
+        imported_apis: List[Dict[str, str]] = []
+        string_apis: List[Dict[str, str]] = []
+        suspicious_apis: List[Dict[str, str]] = []
+        api_combinations: List[Dict[str, Any]] = []
+        script_hits: List[Dict[str, str]] = []
+    else:
+        imported_apis, string_apis, suspicious_apis = _suspicious_api_hits_separated(
+            pe_info, strings, is_document=is_document
+        )
+        api_combinations = _detect_api_combinations(imported_apis, string_apis)
+        script_hits = _script_behavior_hits(strings, is_document=is_document)
+
+    if script_analysis:
+        seen_ind = {h["indicator"] for h in script_hits}
+        for sh in script_analysis.get("indicators", []):
+            if sh["indicator"] not in seen_ind:
+                seen_ind.add(sh["indicator"])
+                script_hits.append(sh)
 
     if pdf_info:
         script_hits.extend(pdf_info.get("active_hits", []))
@@ -740,6 +1214,21 @@ def analyze(
             "match": "vbaProject.bin",
             "reason": "Embedded VBA macro project inside OOXML document",
         })
+    if ole_info.get("has_vba_macros"):
+        script_hits.append({
+            "indicator": "Legacy Office VBA Macros",
+            "mitre_id": "T1204.002",
+            "match": ", ".join(ole_info.get("auto_exec_markers") or ["VBAProject"]),
+            "reason": "Embedded VBA macro storage in legacy OLE2/CFB document",
+        })
+    if elf_info:
+        for sym in elf_info.get("suspicious_symbols", []):
+            script_hits.append({
+                "indicator": f"ELF Symbol: {sym['symbol']}",
+                "mitre_id": sym["mitre_id"],
+                "match": sym["symbol"],
+                "reason": sym["reason"],
+            })
 
     packer_hints = _packer_hints(pe_info)
 
@@ -753,6 +1242,7 @@ def analyze(
                     seen_api.add(a["api"])
                     suspicious_apis.append({
                         "api": a["api"],
+                        "source": a.get("source", "archive_child"),
                         "reason": f"{a['reason']} [in {cname}]",
                     })
             for s in child.get("script_indicators", []):
@@ -768,6 +1258,9 @@ def analyze(
         displayed_chunks = pdf_info["entropy_profile"] or entropy_data["chunks"]
     elif ooxml_info:
         effective_entropy = ooxml_info["structural_entropy"]
+        displayed_chunks = entropy_data["chunks"]
+    elif ole_info:
+        effective_entropy = ole_info["structural_entropy"]
         displayed_chunks = entropy_data["chunks"]
     elif archive_info:
         # Exclude outer archive compression; reflect unpacked inner child entropy (None if unscanned)
@@ -822,8 +1315,18 @@ def analyze(
             score += 45
         if ooxml_info.get("has_external_rels"):
             score += 25
+    elif is_ole:
+        if ole_info.get("has_vba_macros"):
+            score += 40
+        if ole_info.get("auto_exec_markers"):
+            score += 25
+        if ole_info.get("suspicious_keywords"):
+            score += min(25, len(ole_info["suspicious_keywords"]) * 10)
+        if ole_info.get("has_ole10_native"):
+            score += 20
     else:
-        score += min(40, len(suspicious_apis) * 5)
+        score += min(40, len(imported_apis) * 6 + len(string_apis) * 4)
+        score += min(25, len(api_combinations) * 12)
         score += min(45, len(script_hits) * 14)
         score += 15 if raw_entropy >= 7.2 else 0
         score += 15 if packer_hints else 0
@@ -831,6 +1334,8 @@ def analyze(
             score += 10
         if pe_info.get("is_dll") and len(pe_info.get("exports", [])) == 0:
             score += 5
+        if elf_info.get("anomalies"):
+            score += min(25, len(elf_info["anomalies"]) * 8)
 
     return {
         "filename": path.name,
@@ -848,9 +1353,15 @@ def analyze(
         "extra_ioc_strings": extra_ioc_strings,
         "string_count": len(strings),
         "pe": pe_info,
+        "elf": elf_info,
         "pdf": pdf_info,
         "ooxml": ooxml_info,
+        "ole": ole_info,
+        "script_analysis": script_analysis,
         "archive": archive_info,
+        "imported_apis": imported_apis,
+        "string_apis": string_apis,
+        "api_combinations": api_combinations,
         "suspicious_apis": suspicious_apis,
         "script_indicators": script_hits,
         "packer_hints": packer_hints,

@@ -50,7 +50,12 @@ def _run_pipeline(save_path: Path, analysis_id: str, display_name: str | None = 
     if display_name:
         static_data["filename"] = display_name
     extra_strings = static_data.pop("extra_ioc_strings", []) or []
-    iocs = ioc_engine.extract(extract_strings(save_path) + extra_strings)
+    ioc_detail = ioc_engine.extract_detailed(
+        extract_strings(save_path) + extra_strings,
+        default_source="extracted_strings",
+    )
+    iocs = ioc_detail["iocs"]
+    ioc_records = ioc_detail["records"]
     static_data["ioc_count"] = sum(len(v) for v in iocs.values())
 
     ml_data = anomaly_ml.predict(static_data)
@@ -74,6 +79,7 @@ def _run_pipeline(save_path: Path, analysis_id: str, display_name: str | None = 
         "ml": ml_data,
         "spam": spam_data,
         "iocs": iocs,
+        "ioc_records": ioc_records,
         "ai": ai_data,
         "mitre": mitre,
         "rules": rules,
