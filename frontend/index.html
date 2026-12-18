@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ValkyrieTrace · Threat Hunting Workbench</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+
+<header class="app-header">
+  <div class="bar">
+    <img src="/assets/logo.svg" class="logo" alt="ValkyrieTrace" />
+    <div class="titles">
+      <div class="brand">ValkyrieTrace</div>
+      <div class="sub">Threat Hunting &amp; Static Triage</div>
+    </div>
+    <nav>
+      <a href="/" class="active">Workbench</a>
+      <a href="/history.html">Hunt History &amp; IOCs</a>
+      <span class="status-pill"><span class="status-dot"></span><span id="health-text">Connecting…</span></span>
+    </nav>
+  </div>
+</header>
+
+<main>
+<div class="container">
+  <section class="hero">
+    <div>
+      <h1>Autonomous Static Malware Triage &amp; Threat Hunting</h1>
+      <p>
+        Drop any executable, script, archive, or document. ValkyrieTrace executes pure-static
+        inspection, entropy profiling, Isolation Forest anomaly scoring, IOC harvesting,
+        MITRE ATT&amp;CK mapping, and auto-generates YARA/Sigma rules &amp; forensic PDF dossiers.
+      </p>
+      <div class="hero-tags">
+        <span class="tag">PE / ELF / Scripts</span>
+        <span class="tag">Pure-NumPy Isolation Forest</span>
+        <span class="tag">MITRE ATT&amp;CK</span>
+        <span class="tag">Auto YARA &amp; Sigma</span>
+        <span class="tag">AI Analyst Chat</span>
+        <span class="tag">PDF Dossier</span>
+      </div>
+    </div>
+
+    <div class="terminal-card">
+      <div class="terminal-bar">
+        <span class="r"></span><span class="y"></span><span class="g"></span>
+        <small>valkyrietrace-cli · zero-detonation pipeline</small>
+      </div>
+<pre>$ curl -F file=@suspicious.ps1 http://127.0.0.1:5050/api/analyze
+
+{
+  "verdict": "malicious",
+  "severity": "high",
+  "static_risk_score": 82,
+  "ml_probability": 0.91,
+  "mitre": ["T1059.001", "T1105", "T1547.001"],
+  "rules": ["yara", "sigma"],
+  "report_url": "/api/report/&lt;id&gt;"
+}</pre>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Submit Artifact for Triage</h2>
+    <p class="muted">
+      Max upload: <span id="max-size">64</span> MB. Zero-detonation static analysis — files never execute on the host.
+    </p>
+
+    <label class="dropzone" id="dropzone" for="file-input">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#38BDF8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 16V4M12 4l-4 4M12 4l4 4"/>
+        <path d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2"/>
+      </svg>
+      <div class="big">Drop a file here or click to browse</div>
+      <div class="small" id="file-pick">Supports PE (.exe/.dll/.sys), ELF, scripts (.ps1/.bat/.py/.js), Office, PDF, archives.</div>
+      <input id="file-input" type="file" />
+    </label>
+
+    <div class="actions">
+      <button class="btn" id="analyze-btn" disabled>Run Triage Pipeline</button>
+      <button class="btn outline" id="reset-btn" disabled>Clear</button>
+    </div>
+
+    <div class="loader-wrap" id="loader">
+      <div class="progress"><div></div></div>
+      <div class="steps" id="steps">
+        <span class="step now" data-step="hash">Hashing &amp; Entropy</span>
+        <span class="step" data-step="static">Static &amp; PE Parse</span>
+        <span class="step" data-step="ml">Isolation Forest ML</span>
+        <span class="step" data-step="ai">Attack Chain &amp; Rules</span>
+        <span class="step" data-step="report">PDF Dossier</span>
+      </div>
+    </div>
+
+    <div id="error" class="error-box" style="display:none"></div>
+  </section>
+
+  <section class="card">
+    <h2>Built-In Safe Demo Samples</h2>
+    <p class="muted">Test the complete pipeline immediately with harmless synthetic artifacts.</p>
+    <div class="demo-grid" id="demo-grid">
+      <p class="muted">Loading demo artifacts…</p>
+    </div>
+  </section>
+</div>
+</main>
+
+<footer class="app-footer">
+  ValkyrieTrace · Static Malware Triage, Spam/Phishing Detection &amp; Threat Hunting Workbench · Inspired by
+  <a href="https://github.com/Pranav1295-P/Assembly.Ai---Threat-Hunting-Framework" target="_blank" rel="noopener">Assembly.AI Threat Hunting Framework</a>
+</footer>
+
+<script src="/js/app.js"></script>
+</body>
+</html>

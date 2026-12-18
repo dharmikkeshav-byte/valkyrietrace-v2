@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dossier · ValkyrieTrace</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+
+<header class="app-header">
+  <div class="bar">
+    <img src="/assets/logo.svg" class="logo" alt="ValkyrieTrace" />
+    <div class="titles">
+      <div class="brand">ValkyrieTrace</div>
+      <div class="sub">Analysis Dossier</div>
+    </div>
+    <nav>
+      <a href="/">Workbench</a>
+      <a href="/history.html">Hunt History &amp; IOCs</a>
+      <a href="#" id="report-link" target="_blank">Open PDF</a>
+      <span class="status-pill"><span class="status-dot"></span><span id="health-text">Ready</span></span>
+    </nav>
+  </div>
+</header>
+
+<main>
+<div class="container">
+  <section class="card">
+    <h2 id="file-title">Loading analysis…</h2>
+    <div class="muted" id="file-sub"></div>
+    <div class="verdict-grid" id="verdict-grid"></div>
+    <div class="actions">
+      <a class="btn" id="download-pdf" href="#" target="_blank">Download PDF Dossier</a>
+      <a class="btn outline" href="/">Analyze Another File</a>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Executive Summary</h2>
+    <p id="exec-summary" class="muted"></p>
+  </section>
+
+  <section class="card" id="chat-card">
+    <h2>AI Threat Analyst <span class="pill pill-stage" id="chat-provider"></span></h2>
+    <p class="muted" style="margin-top:-4px;">Ask follow-up questions grounded in this artifact's telemetry.</p>
+    <div class="chat-suggestions" id="chat-suggestions">
+      <button class="chip" data-q="Why was this verdict assigned? Walk through the strongest evidence.">Why this verdict?</button>
+      <button class="chip" data-q="Generate a YARA rule to hunt this sample.">Generate YARA rule</button>
+      <button class="chip" data-q="Generate a Sigma rule for these behaviors.">Generate Sigma rule</button>
+      <button class="chip" data-q="Explain what this sample does in plain language for a manager.">Plain-English brief</button>
+      <button class="chip" data-q="List concrete containment and remediation steps.">Remediation steps</button>
+    </div>
+    <div class="chat-window" id="chat-window">
+      <div class="muted" id="chat-empty">No messages yet — select a quick prompt or ask your own question.</div>
+    </div>
+    <form class="chat-input" id="chat-form" autocomplete="off">
+      <textarea id="chat-text" rows="1" placeholder="Ask about indicators, YARA rules, or containment…"></textarea>
+      <button type="submit" class="btn" id="chat-send">Send</button>
+      <button type="button" class="btn outline" id="chat-clear">Clear</button>
+    </form>
+  </section>
+
+  <div class="section-grid">
+    <section class="card">
+      <h2>Artifact Metadata</h2>
+      <div class="kv" id="file-kv"></div>
+    </section>
+    <section class="card">
+      <h2>Binary Entropy Profile</h2>
+      <p class="muted" style="margin-top:-6px;font-size:12.5px;">Chunk Shannon entropy (0–8). Spikes ≥ 7.2 indicate packing or encryption.</p>
+      <div class="chart-wrap" id="entropy-chart"></div>
+    </section>
+  </div>
+
+  <div class="section-grid">
+    <section class="card">
+      <h2>Suspicious APIs &amp; Script Indicators</h2>
+      <div id="apis-block"><p class="muted">None detected.</p></div>
+    </section>
+    <section class="card">
+      <h2>Isolation Forest ML Scoring</h2>
+      <div class="kv" id="ml-kv"></div>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>Process Execution Tree</h2>
+    <div class="tree-svg-wrap" id="tree-svg"></div>
+  </section>
+
+  <section class="card">
+    <h2>Attack Chain Reconstruction</h2>
+    <div id="chain-block"><p class="muted">No chain reconstructed.</p></div>
+  </section>
+
+  <section class="card">
+    <h2>MITRE ATT&amp;CK Coverage</h2>
+    <div id="mitre-block"><p class="muted">No techniques mapped.</p></div>
+  </section>
+
+  <section class="card">
+    <h2>Auto-Generated Detection Rules</h2>
+    <div class="tabs">
+      <button class="tab-btn active" data-rule="yara">YARA Rule</button>
+      <button class="tab-btn" data-rule="sigma">Sigma Rule</button>
+      <span style="flex:1"></span>
+      <button class="btn outline sm" id="copy-rule-btn">Copy Rule</button>
+    </div>
+    <pre class="code-box" id="rule-code"></pre>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Indicators of Compromise (IOCs)</h2>
+      <button class="btn outline sm" id="defang-btn">Defang IOCs</button>
+    </div>
+    <div id="iocs-block"></div>
+  </section>
+
+  <section class="card" id="spam-card" style="display:none;">
+    <h2>Spam &amp; Phishing Assessment</h2>
+    <div class="kv" id="spam-kv" style="margin-bottom:14px;"></div>
+    <div id="spam-signals"></div>
+  </section>
+
+  <section class="card" id="archive-card" style="display:none;">
+    <h2>Archive Contents (Recursive Unpack)</h2>
+    <p class="muted" id="archive-summary" style="margin-top:-6px;"></p>
+    <div id="archive-block"></div>
+  </section>
+
+  <section class="card">
+    <h2>PE Sections</h2>
+    <div id="sections-block"><p class="muted">Not a PE binary.</p></div>
+  </section>
+
+  <section class="card">
+    <h2>Containment Recommendations</h2>
+    <ul id="recs"></ul>
+  </section>
+
+  <section class="card">
+    <h2>Raw JSON Dossier</h2>
+    <button class="btn outline sm" id="toggle-raw">Toggle JSON</button>
+    <pre class="code-box" id="raw" style="display:none;margin-top:12px;"></pre>
+  </section>
+</div>
+</main>
+
+<footer class="app-footer">
+  ValkyrieTrace · Static Malware Triage &amp; Threat Hunting Workbench
+</footer>
+
+<script src="/js/app.js"></script>
+<script>window.renderAnalysisPage();</script>
+</body>
+</html>

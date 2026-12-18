@@ -1,0 +1,243 @@
+"""ValkyrieTrace Flask API — upload, analyze, hunt history, IOC search, YARA/Sigma, chat, PDF."""
+from __future__ import annotations
+
+import json
+import time
+import traceback
+import uuid
+from pathlib import Path
+
+from flask import Flask, jsonify, request, send_file, send_from_directory
+from flask_cors import CORS
+from werkzeug.utils import secure_filename
+
+import config
+import db
+from analyzers import (
+    anomaly_ml,
+    ioc_engine,
+    llm_investigator,
+    mitre_engine,
+    rule_generator,
+    spam_detector,
+    static_engine,
+)
+from demo_samples import DEMO_SAMPLES
+from reports import pdf_report
+from utils.file_utils import extract_strings
+
+
+def _run_pipeline(save_path: Path, analysis_id: str, display_name: str | None = None) -> dict:
+    t0 = time.time()
+    static_data = static_engine.analyze(save_path)
+    if display_name:
+        static_data["filename"] = display_name
+    extra_strings = static_data.pop("extra_ioc_strings", []) or []
+    iocs = ioc_engine.extract(extract_strings(save_path) + extra_strings)
+    static_data["ioc_count"] = sum(len(v) for v in iocs.values())
+
+    ml_data = anomaly_ml.predict(static_data)
+    spam_data = spam_detector.analyze(save_path, static_data, iocs)
+    ai_data = llm_investigator.investigate(static_data, ml_data, iocs, spam=spam_data)
+
+    mitre_static = mitre_engine.map_static(static_data)
+    mitre = mitre_engine.merge(mitre_static, ai_data.get("mitre", []))
+
+    rules = {
+        "yara": rule_generator.generate_yara(static_data, iocs, ai_data),
+        "sigma": rule_generator.generate_sigma(static_data, iocs, mitre, ai_data),
+    }
+
+    elapsed = round(time.time() - t0, 3)
+    payload = {
+        "analysis_id": analysis_id,
+        "elapsed_seconds": elapsed,
+        "static": static_data,
+        "ml": ml_data,
+        "spam": spam_data,
+        "iocs": iocs,
+        "ai": ai_data,
+        "mitre": mitre,
+        "rules": rules,
+        "report_url": f"/api/report/{analysis_id}",
+    }
+
+    db.save_payload(payload)
+    (Path(config.ANALYSIS_CACHE) / f"{analysis_id}.json").write_text(
+        json.dumps(payload, indent=2, default=str), encoding="utf-8"
+    )
+    pdf_path = pdf_report.generate(payload)
+    payload["report_path"] = str(pdf_path)
+    return payload
+
+
+def create_app() -> Flask:
+    app = Flask(
+        __name__,
+        static_folder=str(config.FRONTEND_DIR),
+        static_url_path="",
+    )
+    CORS(app)
+    app.config["MAX_CONTENT_LENGTH"] = config.MAX_UPLOAD_MB * 1024 * 1024
+
+    db.init_db()
+    if not Path(config.MODEL_PATH).exists():
+        from ml_models import train_model
+        train_model.main()
+
+    # ----- Frontend pages -----
+    @app.get("/")
+    def index():
+        return send_from_directory(str(config.FRONTEND_DIR), "index.html")
+
+    @app.get("/analysis.html")
+    def analysis_page():
+        return send_from_directory(str(config.FRONTEND_DIR), "analysis.html")
+
+    @app.get("/history.html")
+    def history_page():
+        return send_from_directory(str(config.FRONTEND_DIR), "history.html")
+
+    # ----- API -----
+    @app.get("/api/health")
+    def health():
+        return jsonify({
+            "status": "ok",
+            "app": "ValkyrieTrace",
+            "version": "1.0.0",
+            "provider": config.llm_provider(),
+            "model_loaded": config.MODEL_PATH.exists(),
+            "max_upload_mb": config.MAX_UPLOAD_MB,
+            "db": {**db.db_info(), "stats": db.stats()},
+        })
+
+    @app.get("/api/demos")
+    def list_demos():
+        return jsonify({
+            "demos": [
+                {"id": k, "filename": v["filename"], "description": v["description"]}
+                for k, v in DEMO_SAMPLES.items()
+            ]
+        })
+
+    @app.post("/api/analyze-demo/<demo_id>")
+    def analyze_demo(demo_id: str):
+        demo = DEMO_SAMPLES.get(demo_id)
+        if not demo:
+            return jsonify({"error": "Unknown demo sample"}), 404
+        aid = uuid.uuid4().hex[:12]
+        save_path = Path(config.UPLOAD_DIR) / f"{aid}_{demo['filename']}"
+        save_path.write_bytes(demo["content"])
+        try:
+            return jsonify(_run_pipeline(save_path, aid, demo["filename"]))
+        except Exception as exc:
+            traceback.print_exc()
+            return jsonify({"error": str(exc), "analysis_id": aid}), 500
+
+    @app.post("/api/analyze")
+    def analyze():
+        if "file" not in request.files:
+            return jsonify({"error": "No 'file' field in multipart payload"}), 400
+        f = request.files["file"]
+        if not f or not f.filename:
+            return jsonify({"error": "Empty filename"}), 400
+
+        aid = uuid.uuid4().hex[:12]
+        safe_name = secure_filename(f.filename) or f"sample_{aid}"
+        save_path = Path(config.UPLOAD_DIR) / f"{aid}_{safe_name}"
+        f.save(save_path)
+        try:
+            return jsonify(_run_pipeline(save_path, aid, safe_name))
+        except Exception as exc:
+            traceback.print_exc()
+            return jsonify({"error": str(exc), "analysis_id": aid}), 500
+
+    @app.get("/api/analysis/<aid>")
+    def get_analysis(aid: str):
+        data = db.get_analysis(aid)
+        if data:
+            return jsonify(data)
+        p = Path(config.ANALYSIS_CACHE) / f"{aid}.json"
+        if p.exists():
+            return send_file(p, mimetype="application/json")
+        return jsonify({"error": "Analysis not found"}), 404
+
+    @app.delete("/api/analysis/<aid>")
+    def remove_analysis(aid: str):
+        ok = db.delete_analysis(aid)
+        return jsonify({"deleted": ok})
+
+    @app.get("/api/report/<aid>")
+    def get_report(aid: str):
+        p = Path(config.REPORT_DIR) / f"{aid}.pdf"
+        if not p.exists():
+            return jsonify({"error": "PDF report not found"}), 404
+        return send_file(
+            p,
+            mimetype="application/pdf",
+            as_attachment=False,
+            download_name=f"ValkyrieTrace_Report_{aid}.pdf",
+        )
+
+    @app.get("/api/history")
+    def history():
+        verdict = (request.args.get("verdict") or "").strip() or None
+        query = (request.args.get("q") or "").strip() or None
+        limit = min(int(request.args.get("limit", "50")), 500)
+        items = db.list_history(limit=limit, verdict=verdict, query=query)
+        return jsonify({
+            "items": items,
+            "count": len(items),
+            "stats": db.stats(),
+            "db": db.db_info(),
+        })
+
+    @app.get("/api/iocs")
+    def iocs_search():
+        kind = (request.args.get("kind") or "").strip() or None
+        q = (request.args.get("q") or "").strip() or None
+        return jsonify({"items": db.search_iocs(kind=kind, query=q)})
+
+    @app.get("/api/chat/<aid>")
+    def get_chat(aid: str):
+        if not db.get_analysis(aid):
+            return jsonify({"error": "Analysis not found"}), 404
+        return jsonify({"analysis_id": aid, "messages": db.list_chat(aid)})
+
+    @app.post("/api/chat/<aid>")
+    def post_chat(aid: str):
+        dossier = db.get_analysis(aid)
+        if not dossier:
+            return jsonify({"error": "Analysis not found"}), 404
+        body = request.get_json(silent=True) or {}
+        user_msg = (body.get("message") or "").strip()
+        if not user_msg:
+            return jsonify({"error": "Empty message"}), 400
+        if len(user_msg) > 4000:
+            return jsonify({"error": "Message too long"}), 400
+
+        history_msgs = [{"role": m["role"], "content": m["content"]} for m in db.list_chat(aid)]
+        history_msgs.append({"role": "user", "content": user_msg})
+        db.add_chat(aid, "user", user_msg)
+
+        result = llm_investigator.chat(dossier, history_msgs)
+        db.add_chat(aid, "assistant", result.get("response", ""), result.get("provider"))
+        return jsonify({
+            "analysis_id": aid,
+            "response": result.get("response", ""),
+            "provider": result.get("provider"),
+        })
+
+    @app.delete("/api/chat/<aid>")
+    def clear_chat(aid: str):
+        return jsonify({"ok": True, "deleted": db.clear_chat(aid)})
+
+    @app.errorhandler(413)
+    def too_large(_):
+        return jsonify({"error": f"File exceeds {config.MAX_UPLOAD_MB} MB limit"}), 413
+
+    return app
+
+
+if __name__ == "__main__":
+    create_app().run(host=config.FLASK_HOST, port=config.FLASK_PORT, debug=config.FLASK_DEBUG)

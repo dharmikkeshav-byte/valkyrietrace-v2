@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hunt History · ValkyrieTrace</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+
+<header class="app-header">
+  <div class="bar">
+    <img src="/assets/logo.svg" class="logo" alt="ValkyrieTrace" />
+    <div class="titles">
+      <div class="brand">ValkyrieTrace</div>
+      <div class="sub">Hunt History &amp; IOC Index</div>
+    </div>
+    <nav>
+      <a href="/">Workbench</a>
+      <a href="/history.html" class="active">Hunt History &amp; IOCs</a>
+      <span class="status-pill"><span class="status-dot"></span><span id="health-text">Ready</span></span>
+    </nav>
+  </div>
+</header>
+
+<main>
+<div class="container">
+  <section class="card">
+    <h2>Threat Hunt Telemetry</h2>
+    <div class="verdict-grid" id="stats-grid"></div>
+    <div class="muted" id="db-meta">Loading SQLite telemetry…</div>
+  </section>
+
+  <section class="card">
+    <h2>Analyzed Artifacts</h2>
+    <div class="filter-bar">
+      <input type="text" id="history-search" class="input-field" placeholder="Search filename, SHA-256, or family…" style="min-width:250px;" />
+      <button class="btn outline sm active" data-verdict="">All</button>
+      <button class="btn outline sm" data-verdict="malicious">Malicious</button>
+      <button class="btn outline sm" data-verdict="phishing">Phishing</button>
+      <button class="btn outline sm" data-verdict="spam">Spam</button>
+      <button class="btn outline sm" data-verdict="suspicious">Suspicious</button>
+      <button class="btn outline sm" data-verdict="inconclusive">Inconclusive</button>
+      <button class="btn outline sm" data-verdict="clean">Clean</button>
+      <button class="btn outline sm" data-verdict="benign">Benign</button>
+      <span class="filter-spacer"></span>
+      <button class="btn outline sm" id="refresh">Refresh</button>
+    </div>
+    <div id="history-table"><p class="muted">Loading…</p></div>
+  </section>
+
+  <section class="card">
+    <h2>Cross-Sample IOC Hunter</h2>
+    <div class="filter-bar">
+      <input type="text" id="ioc-search" class="input-field" placeholder="Filter IOC value (e.g. .xyz, 203.0.113, HKCU)…" style="min-width:260px;" />
+      <select id="ioc-kind" class="input-field">
+        <option value="">All IOC Types</option>
+        <option value="urls">URLs</option>
+        <option value="domains">Domains</option>
+        <option value="ipv4">IPv4</option>
+        <option value="registry">Registry</option>
+        <option value="filepaths">File Paths</option>
+        <option value="mutexes">Mutexes</option>
+        <option value="btc">Bitcoin</option>
+        <option value="base64_blobs">Base64 Blobs</option>
+      </select>
+      <button class="btn sm" id="ioc-hunt-btn">Search IOCs</button>
+    </div>
+    <div id="ioc-hunt-table"><p class="muted">No IOCs indexed yet.</p></div>
+  </section>
+</div>
+</main>
+
+<footer class="app-footer">
+  ValkyrieTrace · Static Malware Triage &amp; Threat Hunting Workbench
+</footer>
+
+<script src="/js/app.js"></script>
+<script>window.renderHistoryPage();</script>
+</body>
+</html>
